@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- The label must be unique and should match reverse domain notation -->
+    <key>Label</key>
+    <string>com.local.clipboardcop</string>
+    
+    <!-- Program to run -->
+    <key>Program</key>
+    <string>/usr/local/bin/clipboardcop</string>
+    
+    <!-- Arguments to pass to the program -->
+    <key>ProgramArguments</key>
+    <array>
+        <!-- Python executable path - UPDATE THIS! Run: which python3 -->
+        <string>/usr/local/bin/python3</string>
+        <string>-m</string>
+        <string>clipboardcop.daemon</string>
+    </array>
+    
+    <!-- Keep the service running -->
+    <key>KeepAlive</key>
+    <true/>
+    
+    <!-- Start immediately after loading -->
+    <key>RunAtLoad</key>
+    <true/>
+    
+    <!-- Standard input/output redirection -->
+    <key>StandardOutPath</key>
+    <string>/Users/USERNAME/.clipboardcop/logs/launchd-stdout.log</string>
+    
+    <key>StandardErrorPath</key>
+    <string>/Users/USERNAME/.clipboardcop/logs/launchd-stderr.log</string>
+    
+    <!-- Restart policy -->
+    <key>RestartOnExit</key>
+    <true/>
+    
+    <!-- Throttling -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    
+    <!-- Set environment variables if needed -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    
+    <!-- Run as user (not required, launchd handles this for LaunchAgents) -->
+    <!-- <key>UserName</key>
+    <string>USERNAME</string> -->
+    
+    <!-- Umask for file permissions -->
+    <key>Umask</key>
+    <integer>0077</integer>
+</dict>
+</plist>

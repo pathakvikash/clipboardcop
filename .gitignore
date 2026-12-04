@@ -1,0 +1,12 @@
+*.egg-info/
+__pycache__/
+*.pyc
+venv/
+.venv/
+.DS_Store
+.claude/
+audiotee/
+audiotee/.build/
+.env
+*.log
+node_modules/

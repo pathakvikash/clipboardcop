@@ -1,0 +1,21 @@
+# Optional dependencies for the meeting transcription feature.
+# The core app does NOT need these; install only if you use `meetings`.
+#
+#   pip install -r requirements-meetings.txt
+#
+# Audio capture (microphone + conversion)
+sounddevice>=0.4
+numpy>=1.21
+
+# Offline speech-to-text backend -- pick ONE for your hardware:
+#   Apple Silicon (recommended, fastest, uses GPU/ANE via Metal):
+mlx-whisper>=0.4 ; platform_machine == "arm64"
+#   Any Mac / Intel (CPU, easy install):
+# faster-whisper>=1.0
+#   whisper.cpp Python bindings (Metal), if you prefer:
+# pywhispercpp>=1.2
+
+# Far-end / system audio is captured by the AudioTee binary (NOT a pip package):
+#   https://github.com/makeusabrew/audiotee
+# Install it, put `audiotee` on your PATH, and grant Screen Recording
+# permission on first run. Requires macOS 14.2+.
