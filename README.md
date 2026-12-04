@@ -27,6 +27,24 @@ Optional meeting transcription: run `./install-meetings.sh` (see `MEETINGS.md`).
 - **Security**: Restrictive file permissions (0600/0700) for privacy
 - **Comprehensive Logging**: Detailed logs for debugging and monitoring
 
+## UI
+
+The web UI (`clipboardcop web`) is a sidebar app with seven sections: Overview, Clipboard, Commands, Meetings, Summaries, Chat and Settings. It has light and dark themes (follows the system, toggle in the sidebar), uses an inline icon set and works offline. Feature-to-endpoint map: [`docs/ui-inventory.md`](docs/ui-inventory.md).
+
+| Light | Dark |
+|---|---|
+| ![Overview](docs/ui/overview-light.png) | ![Overview](docs/ui/overview-dark.png) |
+| ![Clipboard](docs/ui/clipboard-light.png) | ![Clipboard](docs/ui/clipboard-dark.png) |
+| ![Commands](docs/ui/commands-light.png) | ![Commands](docs/ui/commands-dark.png) |
+| ![Meetings](docs/ui/meetings-light.png) | ![Meetings](docs/ui/meetings-dark.png) |
+| ![Summaries](docs/ui/summaries-light.png) | ![Summaries](docs/ui/summaries-dark.png) |
+| ![Chat](docs/ui/chat-light.png) | ![Chat](docs/ui/chat-dark.png) |
+| ![Settings](docs/ui/settings-light.png) | ![Settings](docs/ui/settings-dark.png) |
+
+At about 900 px wide the sidebar collapses to icons: ![Meetings at 900 px](docs/ui/meetings-900px.png)
+
+Screenshots were rendered against stub API data, not a live daemon.
+
 ## Architecture
 
 ```

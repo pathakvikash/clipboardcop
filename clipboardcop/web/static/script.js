@@ -1,1484 +1,1117 @@
+"use strict";
+// ClipboardCop web UI. No dependencies, no build step, no network beyond the app's own /api routes.
+
 const POLL_INTERVAL = 2000;
+const ROUTES = ["overview", "clipboard", "commands", "meetings", "summaries", "chat", "settings"];
+const TITLES = {
+  overview: "Overview", clipboard: "Clipboard", commands: "Commands", meetings: "Meetings",
+  summaries: "Summaries", chat: "Chat", settings: "Settings",
+};
+const THEME_KEY = "clipboardcop-theme";
+
+const $ = (id) => document.getElementById(id);
 const activePolls = new Map();
-let currentEntryId = null;
-let daemonRunning = false;
+let currentRoute = "";
+let currentEntryId = null; // entry shown in the viewer dialog (null for transcripts etc.)
+let viewerText = ""; // text currently in the viewer, for Copy / Explain
 let processingPoll = null; // interval id while a manual recording transcribes
+let chatHistory = [];
+let chatConnectorsLoaded = false;
+let summarizeConnectorsLoaded = false;
+const entryCache = new Map(); // id -> entry, so Copy/Explain need no extra request
 
-document.addEventListener("DOMContentLoaded", function () {
-  setupTabNavigation();
-  setupEventListeners();
-  setupDatePickers();
-  loadInitialData();
-  resumeActivePolls();
-});
+// ---------- utilities ----------
 
-async function withLoading(buttonId, fn) {
-  const btn = document.getElementById(buttonId);
+function esc(text) {
+  if (text == null) return "";
+  return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function ico(name) {
+  return `<svg class="ic" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+}
+
+// Labelled icon button for dynamically rendered rows (handled by one delegated listener).
+function ibtn(act, label, icon, attrs = "", cls = "") {
+  return `<button type="button" class="icon-btn ${cls}" data-act="${act}" ${attrs} aria-label="${esc(label)}" title="${esc(label)}">${ico(icon)}</button>`;
+}
+
+// JSON helper; always resolves with the parsed body (or {}), adding _status and a fallback error.
+async function api(method, path, body) {
+  const opts = { method };
+  if (body !== undefined) {
+    opts.headers = { "Content-Type": "application/json" };
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  let data = {};
+  try { data = await resp.json(); } catch (e) { /* non-JSON body */ }
+  data._status = resp.status;
+  if (!resp.ok && !data.error) data.error = `Request failed (${resp.status})`;
+  return data;
+}
+
+function toast(message, type = "info") {
+  const box = $("app-toasts");
+  const el = document.createElement("div");
+  el.className = `toast ${type}`;
+  el.textContent = message;
+  box.appendChild(el);
+  while (box.children.length > 3) box.firstChild.remove();
+  setTimeout(() => el.remove(), type === "error" ? 6000 : 4000);
+}
+
+function show(el, on = true) { if (el) el.hidden = !on; }
+
+function fmtDate(iso) { return iso ? new Date(iso).toLocaleString() : ""; }
+function today() {
+  const d = new Date();
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().split("T")[0];
+}
+
+async function withLoading(btnId, fn) {
+  const btn = $(btnId);
   if (!btn || btn.disabled) return;
-  const originalText = btn.textContent;
-  const loadingText = btn.getAttribute("data-loading-text") || "Loading...";
   btn.disabled = true;
-  btn.textContent = loadingText;
   btn.classList.add("loading");
-  try {
-    await fn();
-  } finally {
+  btn.setAttribute("aria-busy", "true");
+  try { await fn(); } finally {
     btn.disabled = false;
-    btn.textContent = originalText;
     btn.classList.remove("loading");
+    btn.removeAttribute("aria-busy");
   }
 }
 
+function emptyHtml(msg) { return `<p class="empty">${msg}</p>`; }
+
+// ---------- dialogs ----------
+
+function confirmDialog(message, confirmText = "Delete") {
+  return new Promise((resolve) => {
+    const dlg = $("dlg-confirm");
+    $("dlg-confirm-msg").textContent = message;
+    $("dlg-confirm-ok").textContent = confirmText;
+    dlg.returnValue = "cancel";
+    dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok"), { once: true });
+    dlg.showModal();
+    $("dlg-confirm-cancel").focus();
+  });
+}
+
+function promptDialog(label, value) {
+  return new Promise((resolve) => {
+    const dlg = $("dlg-prompt");
+    $("dlg-prompt-label").textContent = label;
+    $("dlg-prompt-input").value = value;
+    dlg.returnValue = "cancel";
+    dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok" ? $("dlg-prompt-input").value.trim() : null), { once: true });
+    dlg.showModal();
+    $("dlg-prompt-input").select();
+  });
+}
+
+// Open the shared viewer. mode: "text" | "image" | "html"; opts.entryId enables Delete.
+function openViewer(title, mode, opts = {}) {
+  $("dlg-title").textContent = title;
+  show($("dlg-text"), mode === "text");
+  show($("dlg-image"), mode === "image");
+  show($("dlg-html"), mode === "html");
+  show($("dlg-result"), false);
+  $("dlg-result").innerHTML = "";
+  currentEntryId = opts.entryId || null;
+  show($("dlg-delete"), !!opts.entryId);
+  show($("dlg-copy"), !!opts.copy);
+  show($("dlg-explain"), !!opts.explain);
+  const dlg = $("dlg-viewer");
+  if (!dlg.open) dlg.showModal();
+}
+
+function closeViewer() {
+  const dlg = $("dlg-viewer");
+  if (dlg.open) dlg.close();
+  currentEntryId = null;
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    // Fallback for browsers/contexts without the async clipboard API.
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (err) { ok = false; }
+    ta.remove();
+    if (!ok) { toast("Could not copy to clipboard", "error"); return; }
+  }
+  toast("Copied to clipboard", "success");
+}
+
+// ---------- theme ----------
+
+function effectiveTheme() {
+  const set = document.documentElement.getAttribute("data-theme");
+  if (set) return set;
+  return window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function renderThemeButton() {
+  const btn = $("app-theme-toggle");
+  const dark = effectiveTheme() === "dark";
+  const label = dark ? "Switch to light theme" : "Switch to dark theme";
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+  btn.innerHTML = ico(dark ? "sun" : "moon");
+}
+
+function initTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch (e) { /* storage blocked */ }
+  if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
+  renderThemeButton();
+  $("app-theme-toggle").addEventListener("click", () => {
+    const next = effectiveTheme() === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) { /* storage blocked */ }
+    renderThemeButton();
+  });
+  if (window.matchMedia) {
+    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", renderThemeButton);
+  }
+}
+
+// ---------- routing ----------
+
+function routeFromHash() {
+  const r = location.hash.replace(/^#/, "");
+  return ROUTES.includes(r) ? r : "overview";
+}
+
+function showRoute(route, focus) {
+  currentRoute = route;
+  ROUTES.forEach((r) => { show($(`view-${r}`), r === route); });
+  document.querySelectorAll(".nav-link").forEach((a) => {
+    if (a.dataset.route === route) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
+  document.title = `${TITLES[route]} - ClipboardCop`;
+  if (focus) {
+    const h = document.querySelector(`#view-${route} h1`);
+    if (h) h.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+    $("app-main").scrollTop = 0;
+  }
+  const loaders = {
+    overview: () => { updateDaemonStatus(); updateStats(); loadRecentEntries(); checkOllamaStatus(); },
+    clipboard: () => loadEntries(),
+    commands: () => { loadCommands(); checkCommandHookStatus(); },
+    meetings: () => loadMeetingsTab(),
+    summaries: () => { checkOllamaStatus(); loadSummarizeConnectors(); },
+    chat: () => loadChatTab(),
+    settings: () => { loadOllamaConfig(); loadDbInfo(); loadMeetingStatus(); loadModels(); },
+  };
+  loaders[route]();
+}
+
+// ---------- async AI sessions (poll /api/summary/status) ----------
+
 function savePollState() {
   const state = {};
-  for (const [sessionId, info] of activePolls) {
-    state[sessionId] = {
-      resultDivId: info.resultDivId,
-      type: info.type,
-      initialData: info.initialData,
-      startTime: info.startTime,
-    };
+  for (const [sid, info] of activePolls) {
+    state[sid] = { resultId: info.resultId, type: info.type, initialData: info.initialData };
   }
-  sessionStorage.setItem("ai_polls", JSON.stringify(state));
+  try { sessionStorage.setItem("ai_polls", JSON.stringify(state)); } catch (e) { /* ignore */ }
 }
 
 function resumeActivePolls() {
   try {
     const stored = JSON.parse(sessionStorage.getItem("ai_polls") || "{}");
-    for (const [sessionId, info] of Object.entries(stored)) {
-      pollStatus(sessionId, info.resultDivId, info.type, info.initialData);
-    }
+    for (const [sid, info] of Object.entries(stored)) pollStatus(sid, info.resultId, info.type, info.initialData);
   } catch (e) {
-    sessionStorage.removeItem("ai_polls");
+    try { sessionStorage.removeItem("ai_polls"); } catch (err) { /* ignore */ }
   }
 }
 
-async function pollStatus(sessionId, resultDivId, type, initialData) {
-  if (activePolls.has(sessionId)) return;
-  const resultDiv = document.getElementById(resultDivId);
-  if (!resultDiv) return;
-
-  const pollInfo = {
-    resultDivId,
-    type,
-    initialData,
-    startTime: initialData?.startTime || Date.now(),
-    intervalId: null,
-  };
-  activePolls.set(sessionId, pollInfo);
+async function pollStatus(sessionId, resultId, type, initialData) {
+  if (activePolls.has(sessionId) || !$(resultId)) return;
+  const info = { resultId, type, initialData, intervalId: null };
+  activePolls.set(sessionId, info);
   savePollState();
 
   const check = async () => {
     try {
       const resp = await fetch(`/api/summary/status/${sessionId}`);
       if (!resp.ok) {
-        if (resp.status === 404) { stopPolling(sessionId, false); return; }
+        if (resp.status === 404) stopPolling(sessionId);
         return;
       }
       const data = await resp.json();
       if (data.status === "completed") {
-        stopPolling(sessionId, true);
-        renderAiResult(resultDivId, type, initialData, data.result);
+        stopPolling(sessionId);
+        renderAiResult(resultId, type, initialData, data.result);
       } else if (data.status === "error") {
-        stopPolling(sessionId, false);
-        showAiError(resultDiv, data.error || "AI analysis failed");
+        stopPolling(sessionId);
+        showAiError(resultId, data.error || "AI analysis failed");
       }
-    } catch (e) {}
+    } catch (e) { /* transient; retry on next tick */ }
   };
-
-  pollInfo.intervalId = setInterval(check, POLL_INTERVAL);
+  info.intervalId = setInterval(check, POLL_INTERVAL);
   check();
 }
 
-function stopPolling(sessionId, completed) {
+function stopPolling(sessionId) {
   const info = activePolls.get(sessionId);
   if (!info) return;
   if (info.intervalId) clearInterval(info.intervalId);
   activePolls.delete(sessionId);
-  if (completed) savePollState();
-  else {
-    const state = JSON.parse(sessionStorage.getItem("ai_polls") || "{}");
-    delete state[sessionId];
-    sessionStorage.setItem("ai_polls", JSON.stringify(state));
-  }
+  savePollState();
 }
 
 function formatAiText(text) {
-  if (!text) return "No AI analysis available.";
-  const lines = text.split("\n").filter(Boolean);
-  return lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("");
+  if (!text) return "<p>No AI analysis available.</p>";
+  return text.split("\n").filter(Boolean).map((l) => `<p>${esc(l)}</p>`).join("");
 }
 
-function renderAiResult(resultDivId, type, initialData, result) {
-  const resultDiv = document.getElementById(resultDivId);
-  if (!resultDiv) return;
-
-  const dashMap = {
-    "daily-result": "dashboard-daily-result",
-    "weekly-result": "dashboard-weekly-result",
-    "analysis-result": "dashboard-analysis-result",
-  };
-  const dashId = dashMap[resultDivId];
-  const dashDiv = dashId ? document.getElementById(dashId) : null;
-
-  const render = (div) => {
-    if (!div) return;
-    if (type === "daily_summary" || type === "weekly_summary") {
-      div.className = "summary-result success";
-      div.style.display = "block";
-      const isDaily = type === "daily_summary";
-      const title = isDaily
-        ? `Daily Summary - ${initialData.date}`
-        : `Weekly Summary - ${initialData.start_date} to ${initialData.end_date}`;
-      div.innerHTML = `
-        <div class="summary-header"><strong>${title}</strong> <span class="summary-meta">${initialData.entry_count} entries, ${initialData.total_size_kb.toFixed(1)} KB</span></div>
-        <div class="summary-stats">
-          <span class="summary-stat">📝 ${initialData.text_entries} text</span>
-          <span class="summary-stat">🖼 ${initialData.image_entries} images</span>
-        </div>
-        <div class="summary-ai-content">${formatAiText(result)}</div>
-      `;
-    } else if (type === "analyze") {
-      div.className = "summary-result success";
-      div.style.display = "block";
-      div.innerHTML = `
-        <div class="summary-header"><strong>Analysis of Last ${initialData.entries_analyzed} Entries</strong></div>
-        <div class="summary-ai-content">${formatAiText(result)}</div>
-      `;
-    } else if (type === "explain") {
-      div.className = "summary-result success";
-      div.style.display = "block";
-      div.innerHTML = `
-        <div class="summary-header"><strong>Explanation</strong></div>
-        <div class="summary-ai-content">${formatAiText(result)}</div>
-      `;
-    } else if (type === "summarize") {
-      div.className = "summary-result success";
-      div.style.display = "block";
-      const ctx = initialData && initialData.context_title
-        ? `<span class="summary-meta">${escapeHtml(initialData.context_title)}</span>` : "";
-      div.innerHTML = `
-        <div class="summary-header"><strong>Summary</strong> ${ctx}</div>
-        <div class="summary-ai-content">${formatAiText(result)}</div>
-      `;
-    }
-  };
-
-  render(resultDiv);
-  if (dashDiv) render(dashDiv);
+function statsRow(d) {
+  return `<div class="chips"><span class="chip">${d.text_entries} text</span><span class="chip">${d.image_entries} images</span><span class="chip">${d.total_size_kb.toFixed(1)} KB</span></div>`;
 }
 
-function showAiError(resultDiv, errorMsg) {
-  if (!resultDiv) return;
-  resultDiv.className = "summary-result error";
-  resultDiv.innerHTML = `<p>${escapeHtml(errorMsg)}</p>`;
-}
-
-function showGenerating(resultDivId, message) {
-  const div = document.getElementById(resultDivId);
+function renderAiResult(resultId, type, init, result) {
+  const div = $(resultId);
   if (!div) return;
-  div.className = "summary-result loading";
-  div.style.display = "block";
-  div.innerHTML = `${escapeHtml(message)} <span class="spinner"></span>`;
+  div.className = "result success";
+  show(div, true);
+  let head = "";
+  if (type === "daily_summary") {
+    head = `<div class="result-head"><strong>Daily summary: ${esc(init.date)}</strong><span class="meta">${init.entry_count} entries</span></div>${statsRow(init)}`;
+  } else if (type === "weekly_summary") {
+    head = `<div class="result-head"><strong>Weekly summary: ${esc(init.start_date)} to ${esc(init.end_date)}</strong><span class="meta">${init.entry_count} entries</span></div>${statsRow(init)}`;
+  } else if (type === "analyze") {
+    head = `<div class="result-head"><strong>Analysis of last ${init.entries_analyzed} entries</strong></div>`;
+  } else if (type === "explain") {
+    head = `<div class="result-head"><strong>Explanation</strong></div>`;
+  } else if (type === "summarize") {
+    const ctx = init && init.context_title ? `<span class="meta">${esc(init.context_title)}</span>` : "";
+    head = `<div class="result-head"><strong>Summary</strong>${ctx}</div>`;
+  }
+  div.innerHTML = `${head}<div class="ai-text">${formatAiText(result)}</div>`;
 }
 
-function showOllamaUnavailable(resultDivId) {
-  const resultDiv = document.getElementById(resultDivId);
-  if (!resultDiv) return;
-  resultDiv.className = "summary-result success";
-  resultDiv.style.display = "block";
-  resultDiv.innerHTML = '<p style="color: var(--text-secondary);">Ollama not available — install and run Ollama to get AI insights</p>';
+function showAiError(resultId, msg) {
+  const div = $(resultId);
+  if (!div) return;
+  div.className = "result error";
+  show(div, true);
+  div.innerHTML = `<p>${esc(msg)}</p>`;
+}
+
+function showGenerating(resultId, message) {
+  const div = $(resultId);
+  if (!div) return;
+  div.className = "result loading";
+  show(div, true);
+  div.innerHTML = `${esc(message)} <span class="spinner"></span>`;
+}
+
+function showOllamaUnavailable(resultId, hint) {
+  const div = $(resultId);
+  if (!div) return;
+  div.className = "result";
+  show(div, true);
+  div.innerHTML = `<p class="muted">${esc(hint || "Ollama is not available. Install and run Ollama, then pick a model in Settings.")}</p>`;
+}
+
+// ---------- Ollama ----------
+
+function paintOllamaPills(data, err) {
+  ["ov-ollama", "sm-ollama", "ch-ollama"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    if (err) { el.className = "pill bad"; el.textContent = "Connection error"; return; }
+    if (data.available) { el.className = "pill ok"; el.textContent = `Ollama: ${data.model}`; return; }
+    el.className = "pill bad";
+    const hint = data.models && data.models.length ? ` (installed: ${data.models.join(", ")})` : "";
+    el.textContent = `Ollama not available${hint}`;
+  });
+}
+
+async function checkOllamaStatus() {
+  try {
+    paintOllamaPills(await api("GET", "/api/ollama/status"));
+  } catch (e) {
+    paintOllamaPills(null, true);
+  }
 }
 
 async function refreshModelsDropdown(selectModel) {
-  const select = document.getElementById("ollama-model");
-  select.innerHTML = '<option value="">Loading models...</option>';
+  const select = $("st-ollama-model");
+  select.innerHTML = '<option value="">Loading models…</option>';
   try {
-    const response = await fetch("/api/ollama/status");
-    const data = await response.json();
+    const data = await api("GET", "/api/ollama/status");
     if (data.models && data.models.length > 0) {
       select.innerHTML = data.models
-        .map((m) => `<option value="${m}" ${m === selectModel ? "selected" : ""}>${m}</option>`)
-        .join("");
+        .map((m) => `<option value="${esc(m)}" ${m === selectModel ? "selected" : ""}>${esc(m)}</option>`).join("");
     } else {
-      select.innerHTML = '<option value="">No models found — run ollama pull &lt;model&gt;</option>';
+      select.innerHTML = '<option value="">No models found: run ollama pull &lt;model&gt;</option>';
     }
   } catch (e) {
     select.innerHTML = '<option value="">Could not connect to Ollama</option>';
   }
 }
 
-function setupTabNavigation() {
-  const navItems = document.querySelectorAll(".nav-item");
-  const tabContents = document.querySelectorAll(".tab-content");
-
-  navItems.forEach((item) => {
-    item.addEventListener("click", function () {
-      const tabName = this.getAttribute("data-tab");
-      switchToTab(tabName);
-    });
-  });
-}
-
-function switchToTab(tabName) {
-  document.querySelectorAll(".nav-item").forEach((btn) => btn.classList.remove("active"));
-  document.querySelectorAll(".tab-content").forEach((content) => content.classList.remove("active"));
-  const nav = document.querySelector(`.nav-item[data-tab="${tabName}"]`);
-  if (nav) nav.classList.add("active");
-  const target = document.getElementById(tabName);
-  if (target) target.classList.add("active");
-
-  if (tabName === "settings") { loadOllamaConfig(); loadDbInfo(); }
-  if (tabName === "entries") { loadEntries(); }
-  if (tabName === "commands") { loadCommands(); checkCommandHookStatus(); }
-  if (tabName === "meetings") { loadMeetingsTab(); }
-  if (tabName === "chat") { loadChatTab(); }
-  if (tabName === "summaries") { loadSummarizeConnectors(); }
-}
-
-function setupEventListeners() {
-  document.getElementById("start-daemon").addEventListener("click", startDaemon);
-  document.getElementById("stop-daemon").addEventListener("click", stopDaemon);
-  document.getElementById("refresh-status").addEventListener("click", updateDaemonStatus);
-
-  document.getElementById("load-entries-btn").addEventListener("click", loadEntries);
-  document.getElementById("entry-search-btn").addEventListener("click", searchEntries);
-  document.getElementById("entry-search-input").addEventListener("keydown", (e) => { if (e.key === "Enter") searchEntries(); });
-  document.getElementById("delete-text-btn").addEventListener("click", () => deleteByType("text"));
-  document.getElementById("delete-image-btn").addEventListener("click", () => deleteByType("image"));
-  document.getElementById("delete-all-btn").addEventListener("click", deleteAll);
-  document.getElementById("settings-delete-text-btn").addEventListener("click", () => deleteByType("text"));
-  document.getElementById("settings-delete-image-btn").addEventListener("click", () => deleteByType("image"));
-  document.getElementById("settings-delete-all-btn").addEventListener("click", deleteAll);
-
-  document.getElementById("analyze-btn").addEventListener("click", () => withLoading("analyze-btn", analyzeLastEntries));
-  document.getElementById("daily-summary-btn").addEventListener("click", () => {
-    withLoading("daily-summary-btn", async () => {
-      const today = new Date().toISOString().split("T")[0];
-      await getDailySummary(today);
-    });
-  });
-  document.getElementById("weekly-summary-btn").addEventListener("click", () => {
-    withLoading("weekly-summary-btn", async () => {
-      const today = new Date().toISOString().split("T")[0];
-      await getWeeklySummary(today);
-    });
-  });
-
-  document.getElementById("get-daily-btn").addEventListener("click", () => {
-    withLoading("get-daily-btn", async () => {
-      const date = document.getElementById("daily-date").value;
-      if (date) await getDailySummary(date);
-    });
-  });
-  document.getElementById("get-weekly-btn").addEventListener("click", () => {
-    withLoading("get-weekly-btn", async () => {
-      const date = document.getElementById("weekly-date").value;
-      const days = document.getElementById("weekly-days").value;
-      if (date) await getWeeklySummary(date, days);
-    });
-  });
-  document.getElementById("analyze-custom-btn").addEventListener("click", () => {
-    withLoading("analyze-custom-btn", async () => {
-      const limit = document.getElementById("analyze-limit").value;
-      await analyzeEntries(limit);
-    });
-  });
-
-  document.getElementById("save-ollama-settings").addEventListener("click", saveOllamaSettings);
-  document.getElementById("refresh-models").addEventListener("click", () => refreshModelsDropdown());
-
-  document.querySelectorAll(".close").forEach((el) => el.addEventListener("click", closeModal));
-  window.addEventListener("click", function (event) {
-    if (event.target === document.getElementById("entry-modal")) closeModal();
-  });
-
-  document.getElementById("modal-delete-btn").addEventListener("click", modalDeleteEntry);
-  document.getElementById("limit-input").addEventListener("keydown", (e) => { if (e.key === "Enter") loadEntries(); });
-  document.getElementById("type-filter").addEventListener("change", loadEntries);
-  document.getElementById("pinned-filter").addEventListener("change", loadEntries);
-  document.getElementById("sort-filter").addEventListener("change", loadEntries);
-
-  // Commands tab
-  document.getElementById("load-commands-btn").addEventListener("click", loadCommands);
-  document.getElementById("cmd-search-btn").addEventListener("click", searchCommands);
-  document.getElementById("cmd-search-input").addEventListener("keydown", (e) => { if (e.key === "Enter") searchCommands(); });
-  document.getElementById("cmd-sort").addEventListener("change", loadCommands);
-  document.getElementById("cmd-pinned-filter").addEventListener("change", loadCommands);
-  document.getElementById("cmd-limit").addEventListener("keydown", (e) => { if (e.key === "Enter") loadCommands(); });
-  document.getElementById("delete-all-commands-btn").addEventListener("click", deleteAllCommands);
-
-  // Meetings tab
-  document.getElementById("meeting-refresh-btn").addEventListener("click", loadMeetingsTab);
-  document.getElementById("meeting-transcripts-refresh").addEventListener("click", loadTranscripts);
-  document.getElementById("meeting-daemon-start").addEventListener("click", meetingStartDaemon);
-  document.getElementById("meeting-daemon-stop").addEventListener("click", meetingStopDaemon);
-  document.getElementById("meeting-engine-select").addEventListener("change", (e) => setMeetingEngine(e.target.value));
-  document.getElementById("meeting-debug-toggle").addEventListener("change", (e) => setMeetingDebug(e.target.checked));
-  document.getElementById("meeting-model-select").addEventListener("change", (e) => setMeetingModel(e.target.value));
-  document.getElementById("meeting-model-download-btn").addEventListener("click", downloadMeetingModel);
-  document.getElementById("meeting-model-delete-btn").addEventListener("click", deleteMeetingModel);
-  document.getElementById("meeting-record-start").addEventListener("click", startRecording);
-  document.getElementById("meeting-record-stop").addEventListener("click", stopRecording);
-  document.getElementById("meeting-probe-btn").addEventListener("click", probeSystemAudio);
-  document.getElementById("meeting-open-perm-btn").addEventListener("click", openPermissionSettings);
-
-  // Chat tab
-  document.getElementById("chat-connector").addEventListener("change", (e) => onChatConnectorChange(e.target.value));
-  document.getElementById("chat-send").addEventListener("click", sendChat);
-  document.getElementById("chat-clear").addEventListener("click", clearChat);
-  document.getElementById("chat-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
-  });
-
-  // AI Summaries — connector-based summarize
-  document.getElementById("summarize-connector").addEventListener("change", (e) => onSummarizeConnectorChange(e.target.value));
-  document.getElementById("summarize-btn").addEventListener("click", runSummarize);
-}
-
-function setupDatePickers() {
-  const today = new Date().toISOString().split("T")[0];
-  document.getElementById("daily-date").value = today;
-  document.getElementById("weekly-date").value = today;
-}
-
-function loadInitialData() {
-  updateDaemonStatus();
-  updateStats();
-  checkOllamaStatus();
-  loadEntries();
-  loadRecentEntries();
-  loadOllamaConfig();
-  loadDbInfo();
-  loadServices();
-}
-
-// --- Daemon ---
-
-async function updateDaemonStatus() {
-  try {
-    const response = await fetch("/api/daemon/status");
-    const data = await response.json();
-    const statusBox = document.getElementById("daemon-status");
-    daemonRunning = data.running;
-    if (data.running) {
-      const r = data.resources || {};
-      const cpu = r.cpu_percent != null ? r.cpu_percent.toFixed(1) : "?";
-      const mem = r.mem_percent != null ? r.mem_percent.toFixed(1) : "?";
-      const rss = r.rss_mb != null ? r.rss_mb.toFixed(1) : "?";
-      const pidDisplay = data.pid != null ? `(PID: ${data.pid})` : "";
-      statusBox.className = "status-box running";
-      statusBox.innerHTML = `
-        ● Daemon is running <span style="opacity:0.6;font-size:0.85em;">${pidDisplay}</span>
-        <span class="daemon-resources">
-          <span class="res-item" title="CPU usage">🔄 ${cpu}%</span>
-          <span class="res-item" title="Memory usage">💾 ${mem}% (${rss} MB)</span>
-        </span>
-      `;
-    } else {
-      statusBox.className = "status-box stopped";
-      statusBox.innerHTML = "○ Daemon is not running";
-    }
-    loadServices();
-  } catch (error) {
-    console.error("Error checking daemon status:", error);
-  }
-}
-
-async function startDaemon() {
-  try {
-    const response = await fetch("/api/daemon/start", { method: "POST" });
-    const data = await response.json();
-    if (data.success) {
-      if (data.already_running) {
-        showNotification(`Already running (PID: ${data.pid})`, "info");
-      } else {
-        showNotification(`Daemon started (PID: ${data.pid})`, "success");
-      }
-      updateDaemonStatus();
-    } else {
-      showNotification(data.error || "Failed to start daemon", "error");
-    }
-  } catch (error) {
-    showNotification("Error starting daemon", "error");
-  }
-}
-
-async function stopDaemon() {
-  try {
-    const response = await fetch("/api/daemon/stop", { method: "POST" });
-    const data = await response.json();
-    if (data.success) {
-      if (data.already_stopped) {
-        showNotification("Daemon is not running", "info");
-      } else {
-        showNotification(`Daemon stopped (PID: ${data.pid})`, "success");
-      }
-      updateDaemonStatus();
-    } else {
-      showNotification(data.error || "Failed to stop daemon", "error");
-    }
-  } catch (error) {
-    showNotification("Error stopping daemon", "error");
-  }
-}
-
-// --- Stats ---
-
-async function updateStats() {
-  try {
-    const response = await fetch("/api/stats");
-    const data = await response.json();
-    document.getElementById("stat-total").textContent = data.total_entries || 0;
-    document.getElementById("stat-text").textContent = data.text_entries || 0;
-    document.getElementById("stat-image").textContent = data.image_entries || 0;
-    document.getElementById("stat-size").textContent = (data.total_size_mb || 0).toFixed(2) + " MB";
-  } catch (error) {
-    console.error("Error loading statistics:", error);
-  }
-}
-
-// --- Entries ---
-
-function renderEntryItem(entry) {
-  const content = entry.content || entry.preview || "";
-  const imageUrl = entry.image_url || (entry.image_path ? `/api/images/${entry.image_path}` : "");
-  const size = entry.size_kb ? entry.size_kb.toFixed(1) + " KB" : "";
-  const ts = entry.timestamp ? new Date(entry.timestamp).toLocaleString() : "";
-  const pinIcon = entry.pinned ? "📌" : "📍";
-  const pinTitle = entry.pinned ? "Unpin" : "Pin to top";
-  const previewHtml = entry.type === "text"
-    ? `<div class="entry-preview">${escapeHtml((entry.preview || content || "").substring(0, 200))}</div>`
-    : (imageUrl ? `<div class="entry-image-preview"><img src="${imageUrl}" /></div>` : `<div class="entry-preview">Image: ${escapeHtml(entry.image_path || "")}</div>`);
-  return `
-    <div class="entry-item ${entry.type}${entry.pinned ? ' pinned' : ''}">
-      <div class="entry-header">
-        <div style="display:flex;align-items:center;gap:8px;">
-          <span class="entry-type-badge ${entry.type}">${escapeHtml(entry.type)}</span>
-          ${entry.pinned ? '<span class="pinned-badge">📌 Pinned</span>' : ''}
-          <span class="entry-timestamp">${escapeHtml(ts)}</span>
-        </div>
-        <span class="entry-size-badge">${size}</span>
-      </div>
-      ${previewHtml}
-      <div class="entry-actions">
-        <button class="btn btn-sm btn-ghost entry-view-btn" data-id="${entry.id}">View</button>
-        <button class="btn btn-sm entry-pin-btn" data-id="${entry.id}" title="${pinTitle}" style="font-size:0.85em;padding:4px 8px;background:transparent;border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;">${pinIcon}</button>
-        <button class="btn btn-sm btn-danger entry-delete-btn" data-id="${entry.id}">Delete</button>
-      </div>
-    </div>
-  `;
-}
-
-function renderEntriesWithSections(entries) {
-  const pinned = entries.filter(e => e.pinned);
-  const unpinned = entries.filter(e => !e.pinned);
-  let html = "";
-  if (pinned.length > 0) {
-    html += '<div class="entries-section-header">📌 Pinned</div>';
-    html += pinned.map(renderEntryItem).join("");
-  }
-  if (unpinned.length > 0) {
-    if (pinned.length > 0) {
-      html += '<div class="entries-section-divider"></div>';
-      html += '<div class="entries-section-header">📋 All Entries</div>';
-    }
-    html += unpinned.map(renderEntryItem).join("");
-  }
-  return html;
-}
-
-async function loadEntries() {
-  const entriesList = document.getElementById("entries-list");
-  const countEl = document.getElementById("entry-count");
-  try {
-    const limit = document.getElementById("limit-input").value || 50;
-    const type = document.getElementById("type-filter").value || "";
-    const pinned = document.getElementById("pinned-filter").value || "all";
-    const sort = document.getElementById("sort-filter").value || "date";
-    let url = `/api/entries?limit=${limit}&pinned=${pinned}&sort=${sort}`;
-    if (type) url += `&type=${type}`;
-
-    const response = await fetch(url);
-    const data = await response.json();
-
-    if (!data.entries || data.entries.length === 0) {
-      entriesList.innerHTML = '<div class="empty-state"><div class="empty-icon">📄</div><p>No entries found</p></div>';
-      if (countEl) countEl.textContent = "";
-      return;
-    }
-
-    if (countEl) countEl.textContent = `${data.entries.length} entries shown`;
-    entriesList.innerHTML = renderEntriesWithSections(data.entries);
-  } catch (error) {
-    entriesList.innerHTML = '<div class="empty-state"><div class="empty-icon">⚠️</div><p>Error loading entries</p></div>';
-  }
-}
-
-async function searchEntries() {
-  const query = document.getElementById("entry-search-input").value.trim();
-  const entriesList = document.getElementById("entries-list");
-  const countEl = document.getElementById("entry-count");
-  if (!query) { loadEntries(); return; }
-  try {
-    const limit = document.getElementById("limit-input").value || 50;
-    const type = document.getElementById("type-filter").value || "";
-    const pinned = document.getElementById("pinned-filter").value || "all";
-    const sort = document.getElementById("sort-filter").value || "date";
-    let url = `/api/entries/search?q=${encodeURIComponent(query)}&limit=${limit}&pinned=${pinned}&sort=${sort}`;
-    if (type) url += `&type=${type}`;
-
-    const response = await fetch(url);
-    const data = await response.json();
-
-    if (!data.entries || data.entries.length === 0) {
-      entriesList.innerHTML = `<div class="empty-state"><div class="empty-icon">🔍</div><p>No entries matching "${escapeHtml(query)}"</p></div>`;
-      if (countEl) countEl.textContent = "";
-      return;
-    }
-
-    if (countEl) countEl.textContent = `${data.entries.length} results for "${escapeHtml(query)}"`;
-
-    entriesList.innerHTML = renderEntriesWithSections(data.entries);
-  } catch (e) {
-    entriesList.innerHTML = '<div class="empty-state"><div class="empty-icon">⚠️</div><p>Error searching entries</p></div>';
-  }
-}
-
-// Event delegation for entry actions
-document.addEventListener("click", function (e) {
-  const viewBtn = e.target.closest(".entry-view-btn");
-  if (viewBtn) {
-    const id = parseInt(viewBtn.dataset.id);
-    viewEntryById(id);
-    return;
-  }
-  const deleteBtn = e.target.closest(".entry-delete-btn");
-  if (deleteBtn) {
-    const id = parseInt(deleteBtn.dataset.id);
-    deleteEntry(id);
-    return;
-  }
-  const pinBtn = e.target.closest(".entry-pin-btn");
-  if (pinBtn) {
-    const id = parseInt(pinBtn.dataset.id);
-    togglePin(id);
-    return;
-  }
-});
-
-async function viewEntryById(id) {
-  const modal = document.getElementById("entry-modal");
-  const title = document.getElementById("modal-title");
-  const contentPre = document.getElementById("modal-content-text");
-
-  title.textContent = `Entry #${id} — Loading...`;
-  contentPre.textContent = "Loading...";
-  modal.classList.add("show");
-  currentEntryId = id;
-  // Restore the delete button (the transcript viewer hides it).
-  const delBtn = document.getElementById("modal-delete-btn");
-  if (delBtn) delBtn.style.display = "";
-
-  try {
-    const resp = await fetch(`/api/entries/${id}`);
-    if (!resp.ok) throw new Error("Not found");
-    const data = await resp.json();
-    title.textContent = `Entry #${id} (${data.type.toUpperCase()})`;
-    if (data.type === "image" && data.image_url) {
-      contentPre.style.display = "none";
-      let container = document.getElementById("modal-image-container");
-      if (!container) {
-        container = document.createElement("div");
-        container.id = "modal-image-container";
-        container.className = "modal-image-container";
-        contentPre.parentNode.insertBefore(container, contentPre);
-      }
-      container.innerHTML = `<img src="${data.image_url}" alt="Clipboard image" />`;
-      container.style.display = "";
-    } else {
-      const container = document.getElementById("modal-image-container");
-      if (container) container.style.display = "none";
-      contentPre.style.display = "";
-      contentPre.textContent = data.content || data.preview || "(empty)";
-    }
-  } catch (e) {
-    title.textContent = `Entry #${id}`;
-    contentPre.textContent = "Could not load entry content.";
-  }
-}
-
-async function deleteEntry(entryId) {
-  if (!confirm("Delete this entry?")) return;
-  try {
-    const response = await fetch(`/api/entries/${entryId}`, { method: "DELETE" });
-    const data = await response.json();
-    if (data.success) {
-      showNotification("Entry deleted", "success");
-      loadEntries();
-      updateStats();
-    } else {
-      showNotification("Failed to delete entry", "error");
-    }
-  } catch (error) {
-    showNotification("Error deleting entry", "error");
-  }
-}
-
-async function togglePin(entryId) {
-  try {
-    const response = await fetch(`/api/entries/${entryId}/pin`, { method: "POST" });
-    const data = await response.json();
-    if (data.success) {
-      showNotification(data.pinned ? "Pinned to top" : "Unpinned", "success");
-      loadEntries();
-      loadRecentEntries();
-    } else {
-      showNotification("Failed to toggle pin", "error");
-    }
-  } catch (error) {
-    showNotification("Error toggling pin", "error");
-  }
-}
-
-async function deleteByType(type) {
-  if (!confirm(`Delete all ${type} entries? This cannot be undone!`)) return;
-  try {
-    const response = await fetch(`/api/entries/by-type/${type}`, { method: "DELETE" });
-    const data = await response.json();
-    if (data.success) {
-      showNotification(`Deleted ${data.deleted} ${type} entries`, "success");
-      loadEntries();
-      updateStats();
-    } else {
-      showNotification("Failed to delete entries", "error");
-    }
-  } catch (error) {
-    showNotification("Error deleting entries", "error");
-  }
-}
-
-async function deleteAll() {
-  if (!confirm("Delete ALL entries? This cannot be undone!")) return;
-  if (!confirm("Are you really sure? This will remove all clipboard history.")) return;
-  try {
-    const response = await fetch("/api/entries/clear-all", { method: "DELETE" });
-    const data = await response.json();
-    if (data.success) {
-      showNotification(`Deleted all ${data.deleted} entries`, "success");
-      loadEntries();
-      loadRecentEntries();
-      updateStats();
-    } else {
-      showNotification("Failed to clear entries", "error");
-    }
-  } catch (error) {
-    showNotification("Error clearing entries", "error");
-  }
-}
-
-async function loadRecentEntries() {
-  const container = document.getElementById("dashboard-recent-entries");
-  if (!container) return;
-  try {
-    const resp = await fetch("/api/entries?limit=5");
-    const data = await resp.json();
-    if (!data.entries || data.entries.length === 0) {
-      container.innerHTML = '<div style="text-align:center;color:var(--text-muted);padding:16px;">No entries yet — copy something to get started</div>';
-      return;
-    }
-    container.innerHTML = data.entries.map((e) => {
-      const ts = e.timestamp ? new Date(e.timestamp).toLocaleString() : "";
-      const imageUrl = e.image_url || (e.image_path ? `/api/images/${e.image_path}` : "");
-      const preview = e.type === "text"
-        ? escapeHtml((e.preview || "").substring(0, 120))
-        : (imageUrl ? `<img src="${imageUrl}" style="max-height:40px;max-width:100%;border-radius:4px;vertical-align:middle;" />` : `[Image]`);
-      const pinIcon = e.pinned ? "📌" : "📍";
-      return `<div class="entry-item ${e.type}${e.pinned ? ' pinned' : ''}" style="padding:10px 12px;margin-bottom:0;border-radius:0;border-left-width:2px;border-bottom:0;">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-            <span class="entry-type-badge ${e.type}" style="font-size:0.65em;">${e.type}</span>
-            ${e.pinned ? '<span class="pinned-badge" style="font-size:0.85em;">📌 Pinned</span>' : ''}
-            <span style="font-size:0.78em;color:var(--text-muted);white-space:nowrap;">${escapeHtml(ts)}</span>
-          </div>
-          <div style="display:flex;gap:6px;flex-shrink:0;">
-            <button class="btn btn-sm entry-pin-btn" data-id="${e.id}" style="font-size:0.75em;padding:2px 6px;background:transparent;border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;">${pinIcon}</button>
-            <button class="btn btn-sm btn-ghost entry-view-btn" data-id="${e.id}" style="padding:3px 8px;font-size:0.75em;">View</button>
-            <button class="btn btn-sm btn-danger entry-delete-btn" data-id="${e.id}" style="padding:3px 8px;font-size:0.75em;">Del</button>
-          </div>
-        </div>
-        <div style="font-size:0.78em;color:var(--text-secondary);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${preview}</div>
-      </div>`;
-      return `<div class="entry-item ${e.type}${e.pinned ? ' pinned' : ''}" style="padding:10px 12px;margin-bottom:0;border-radius:0;border-left-width:2px;border-bottom:0;">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-            <span class="entry-type-badge ${e.type}" style="font-size:0.65em;">${e.type}</span>
-            ${e.pinned ? '<span class="pinned-badge" style="font-size:0.85em;">📌 Pinned</span>' : ''}
-            <span style="font-size:0.78em;color:var(--text-muted);white-space:nowrap;">${escapeHtml(ts)}</span>
-          </div>
-          <div style="display:flex;gap:6px;flex-shrink:0;">
-            <button class="btn btn-sm entry-pin-btn" data-id="${e.id}" style="font-size:0.75em;padding:2px 6px;background:transparent;border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;">${pinIcon}</button>
-            <button class="btn btn-sm btn-ghost entry-view-btn" data-id="${e.id}" style="padding:3px 8px;font-size:0.75em;">View</button>
-            <button class="btn btn-sm btn-danger entry-delete-btn" data-id="${e.id}" style="padding:3px 8px;font-size:0.75em;">Del</button>
-          </div>
-        </div>
-        <div style="font-size:0.78em;color:var(--text-secondary);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${preview}</div>
-      </div>`;
-    }).join("");
-  } catch (e) {
-    container.innerHTML = '<div style="text-align:center;color:var(--text-muted);padding:16px;">Error loading entries</div>';
-  }
-}
-
-// --- Commands ---
-
-async function checkCommandHookStatus() {
-  const badge = document.getElementById("commands-status-badge");
-  if (!badge) return;
-  try {
-    const resp = await fetch("/api/commands/stats");
-    const data = await resp.json();
-    if (data.total_unique_commands !== undefined) {
-      badge.className = "badge badge-success";
-      badge.innerHTML = `✓ ${data.total_runs || 0} runs, ${data.total_unique_commands || 0} unique`;
-    } else {
-      badge.className = "badge badge-warning";
-      badge.textContent = "Hook not capturing";
-    }
-  } catch (e) {
-    badge.className = "badge badge-error";
-    badge.textContent = "Daemon not running";
-  }
-}
-
-function renderCommandItem(cmd) {
-  const exitIcon = cmd.exit_code === 0 ? "✓" : `✗(${cmd.exit_code || "?"})`;
-  const exitClass = cmd.exit_code === 0 ? "exit-success" : "exit-fail";
-  const lastRun = cmd.last_run ? new Date(cmd.last_run).toLocaleString() : "";
-  const pinIcon = cmd.pinned ? "📌" : "📍";
-  const pinTitle = cmd.pinned ? "Unpin" : "Pin to top";
-  return `
-    <div class="entry-item command${cmd.pinned ? ' pinned' : ''}">
-      <div class="entry-header">
-        <div style="display:flex;align-items:center;gap:8px;">
-          <span class="entry-type-badge command">cmd</span>
-          ${cmd.pinned ? '<span class="pinned-badge">📌 Pinned</span>' : ''}
-          <span class="entry-timestamp" title="Last run">${escapeHtml(lastRun)}</span>
-          <span class="cmd-exit-badge ${exitClass}">${exitIcon}</span>
-        </div>
-        <div style="display:flex;align-items:center;gap:12px;">
-          <span class="cmd-run-count" title="Times run">×${cmd.run_count}</span>
-          <button class="btn btn-sm cmd-pin-btn" data-id="${cmd.id}" title="${pinTitle}" style="font-size:0.85em;padding:4px 8px;background:transparent;border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;">${pinIcon}</button>
-          <button class="btn btn-sm btn-danger cmd-delete-btn" data-id="${cmd.id}">Delete</button>
-        </div>
-      </div>
-      <div class="cmd-text"><code>${escapeHtml(cmd.command)}</code></div>
-      ${cmd.working_dir ? `<div class="cmd-cwd" title="Working directory">${escapeHtml(cmd.working_dir)}</div>` : ""}
-    </div>
-  `;
-}
-
-function renderCommandsWithSections(entries) {
-  const pinned = entries.filter(e => e.pinned);
-  const unpinned = entries.filter(e => !e.pinned);
-  let html = "";
-  if (pinned.length > 0) {
-    html += '<div class="entries-section-header">📌 Pinned</div>';
-    html += pinned.map(renderCommandItem).join("");
-  }
-  if (unpinned.length > 0) {
-    if (pinned.length > 0) {
-      html += '<div class="entries-section-divider"></div>';
-      html += '<div class="entries-section-header">⌨️ All Commands</div>';
-    }
-    html += unpinned.map(renderCommandItem).join("");
-  }
-  return html;
-}
-
-async function loadCommands() {
-  const list = document.getElementById("commands-list");
-  if (!list) return;
-  try {
-    const limit = document.getElementById("cmd-limit").value || 50;
-    const sort = document.getElementById("cmd-sort").value || "last_run";
-    const pinned = document.getElementById("cmd-pinned-filter").value || "all";
-    const resp = await fetch(`/api/commands?limit=${limit}&sort=${sort}&pinned=${pinned}`);
-    const data = await resp.json();
-
-    if (!data.entries || data.entries.length === 0) {
-      list.innerHTML = '<div class="empty-state"><div class="empty-icon">⌨️</div><p>No commands captured yet. Install the shell hook: <code>clipboardcop shell install</code></p></div>';
-      return;
-    }
-
-    list.innerHTML = renderCommandsWithSections(data.entries);
-  } catch (e) {
-    list.innerHTML = '<div class="empty-state"><div class="empty-icon">⚠️</div><p>Error loading commands</p></div>';
-  }
-}
-
-async function searchCommands() {
-  const query = document.getElementById("cmd-search-input").value.trim();
-  if (!query) { loadCommands(); return; }
-  const list = document.getElementById("commands-list");
-  if (!list) return;
-  try {
-    const limit = document.getElementById("cmd-limit").value || 50;
-    const pinned = document.getElementById("cmd-pinned-filter").value || "all";
-    const sort = document.getElementById("cmd-sort").value || "last_run";
-    const resp = await fetch(`/api/commands/search?q=${encodeURIComponent(query)}&limit=${limit}&pinned=${pinned}&sort=${sort}`);
-    const data = await resp.json();
-
-    if (!data.entries || data.entries.length === 0) {
-      list.innerHTML = `<div class="empty-state"><div class="empty-icon">🔍</div><p>No commands matching "${escapeHtml(query)}"</p></div>`;
-      return;
-    }
-
-    list.innerHTML = renderCommandsWithSections(data.entries);
-  } catch (e) {
-    list.innerHTML = '<div class="empty-state"><div class="empty-icon">⚠️</div><p>Error searching commands</p></div>';
-  }
-}
-
-async function deleteAllCommands() {
-  if (!confirm("Delete ALL captured commands? This cannot be undone!")) return;
-  if (!confirm("Are you really sure?")) return;
-  try {
-    const resp = await fetch("/api/commands/clear-all", { method: "DELETE" });
-    const data = await resp.json();
-    if (data.success) {
-      showNotification(`Deleted all ${data.deleted} commands`, "success");
-      loadCommands();
-      checkCommandHookStatus();
-    } else {
-      showNotification("Failed to delete commands", "error");
-    }
-  } catch (e) {
-    showNotification("Error deleting commands", "error");
-  }
-}
-
-// Event delegation for command delete and pin buttons
-document.addEventListener("click", function (e) {
-  const delBtn = e.target.closest(".cmd-delete-btn");
-  if (delBtn) {
-    const id = parseInt(delBtn.dataset.id);
-    deleteCommandById(id);
-  }
-  const pinBtn = e.target.closest(".cmd-pin-btn");
-  if (pinBtn) {
-    const id = parseInt(pinBtn.dataset.id);
-    togglePinCommand(id);
-  }
-});
-
-async function deleteCommandById(id) {
-  if (!confirm("Delete this command entry?")) return;
-  try {
-    const resp = await fetch(`/api/commands/${id}`, { method: "DELETE" });
-    const data = await resp.json();
-    if (data.success) {
-      showNotification("Command deleted", "success");
-      loadCommands();
-      checkCommandHookStatus();
-    } else {
-      showNotification("Failed to delete command", "error");
-    }
-  } catch (e) {
-    showNotification("Error deleting command", "error");
-  }
-}
-
-async function togglePinCommand(cmdId) {
-  try {
-    const response = await fetch(`/api/commands/${cmdId}/pin`, { method: "POST" });
-    const data = await response.json();
-    if (data.success) {
-      showNotification(data.pinned ? "Pinned to top" : "Unpinned", "success");
-      loadCommands();
-    } else {
-      showNotification("Failed to toggle pin", "error");
-    }
-  } catch (error) {
-    showNotification("Error toggling pin", "error");
-  }
-}
-
-// --- AI / Ollama ---
-
-async function checkOllamaStatus() {
-  try {
-    const response = await fetch("/api/ollama/status");
-    const data = await response.json();
-    const badge = document.getElementById("ollama-status");
-    if (data.available) {
-      badge.className = "ollama-badge available";
-      badge.innerHTML = `✓ ${escapeHtml(data.model)}`;
-    } else {
-      badge.className = "ollama-badge unavailable";
-      const hint = (data.models && data.models.length > 0) ? ` (available: ${data.models.join(", ")})` : "";
-      badge.innerHTML = `✗ Not available${hint}`;
-    }
-  } catch (error) {
-    const badge = document.getElementById("ollama-status");
-    badge.className = "ollama-badge unavailable";
-    badge.innerHTML = "✗ Connection error";
-  }
-}
-
 async function loadOllamaConfig() {
   try {
-    const response = await fetch("/api/ollama/status");
-    const data = await response.json();
-    document.getElementById("ollama-url").value = data.url || "http://localhost:11434";
+    const data = await api("GET", "/api/ollama/status");
+    $("st-ollama-url").value = data.url || "http://localhost:11434";
     await refreshModelsDropdown(data.model);
-    checkOllamaStatus();
+    paintOllamaPills(data);
   } catch (e) {
     console.error("Error loading Ollama config:", e);
   }
 }
 
-// --- Helpers for dual-tab rendering ---
-
-function showStatsAndGenerating(resultDivId, dashboardDivId, html) {
-  const main = document.getElementById(resultDivId);
-  const dash = dashboardDivId ? document.getElementById(dashboardDivId) : null;
-  if (main) { main.className = "summary-result success"; main.style.display = "block"; main.innerHTML = html; }
-  if (dash) { dash.className = "summary-result success"; dash.style.display = "block"; dash.innerHTML = html; }
-}
-
-function showBothError(resultDivId, dashboardDivId, msg) {
-  const main = document.getElementById(resultDivId);
-  const dash = dashboardDivId ? document.getElementById(dashboardDivId) : null;
-  if (main) { main.className = "summary-result error"; main.style.display = "block"; main.innerHTML = msg; }
-  if (dash) { dash.className = "summary-result error"; dash.style.display = "block"; dash.innerHTML = msg; }
-}
-
-// --- Async AI ---
-
-async function getDailySummary(date) {
-  const resultDivId = "daily-result";
-  const dashDivId = "dashboard-daily-result";
-  showGenerating(resultDivId, "Loading daily summary...");
-  if (dashDivId && document.getElementById(dashDivId)) {
-    document.getElementById(dashDivId).style.display = "none";
-  }
-
-  try {
-    const response = await fetch(`/api/summary/daily/${date}`);
-    const data = await response.json();
-    if (!data.ollama_available) { showOllamaUnavailable(resultDivId); return; }
-
-    const html = `
-      <div class="summary-header"><strong>Daily Summary — ${escapeHtml(date)}</strong> <span class="summary-meta">${data.entry_count} entries</span></div>
-      <div class="summary-stats">
-        <span class="summary-stat">📝 ${data.text_entries} text</span>
-        <span class="summary-stat">🖼 ${data.image_entries} images</span>
-        <span class="summary-stat">📦 ${data.total_size_kb.toFixed(1)} KB</span>
-      </div>
-      <div class="generating-ai"><span class="spinner"></span> Generating AI insights...</div>
-    `;
-    showStatsAndGenerating(resultDivId, dashDivId, html);
-    if (data.session_id) pollStatus(data.session_id, resultDivId, "daily_summary", data);
-  } catch (error) {
-    showBothError(resultDivId, dashDivId, "Error loading daily summary");
-  }
-}
-
-async function getWeeklySummary(date, days = 7) {
-  const resultDivId = "weekly-result";
-  const dashDivId = "dashboard-weekly-result";
-  showGenerating(resultDivId, "Loading weekly summary...");
-  if (dashDivId && document.getElementById(dashDivId)) {
-    document.getElementById(dashDivId).style.display = "none";
-  }
-
-  try {
-    const response = await fetch(`/api/summary/weekly/${date}?days=${days}`);
-    const data = await response.json();
-    if (!data.ollama_available) { showOllamaUnavailable(resultDivId); return; }
-
-    const html = `
-      <div class="summary-header"><strong>Weekly Summary — ${escapeHtml(data.start_date)} to ${escapeHtml(data.end_date)}</strong> <span class="summary-meta">${data.entry_count} entries</span></div>
-      <div class="summary-stats">
-        <span class="summary-stat">📝 ${data.text_entries} text</span>
-        <span class="summary-stat">🖼 ${data.image_entries} images</span>
-        <span class="summary-stat">📦 ${data.total_size_kb.toFixed(1)} KB</span>
-      </div>
-      <div class="generating-ai"><span class="spinner"></span> Generating AI insights...</div>
-    `;
-    showStatsAndGenerating(resultDivId, dashDivId, html);
-    if (data.session_id) pollStatus(data.session_id, resultDivId, "weekly_summary", data);
-  } catch (error) {
-    showBothError(resultDivId, dashDivId, "Error loading weekly summary");
-  }
-}
-
-async function analyzeLastEntries() { await analyzeEntries(20); }
-
-async function analyzeEntries(limit) {
-  const resultDivId = "analysis-result";
-  const dashDivId = "dashboard-analysis-result";
-  showGenerating(resultDivId, "Analyzing entries...");
-
-  try {
-    const response = await fetch("/api/summary/analyze", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ limit: parseInt(limit) }),
-    });
-    const data = await response.json();
-    if (!data.ollama_available) {
-      const msg = '<p style="color: var(--text-secondary);">Ollama not available — ensure service is running</p>';
-      const main = document.getElementById(resultDivId);
-      const dash = document.getElementById(dashDivId);
-      if (main) { main.className = "summary-result success"; main.style.display = "block"; main.innerHTML = msg; }
-      if (dash) { dash.className = "summary-result success"; dash.style.display = "block"; dash.innerHTML = msg; }
-      return;
-    }
-    if (data.session_id) {
-      showGenerating(resultDivId, "Analyzing entries...");
-      pollStatus(data.session_id, resultDivId, "analyze", data);
-    }
-  } catch (error) {
-    showBothError(resultDivId, dashDivId, "Error analyzing entries");
-  }
-}
-
-// --- Settings ---
-
 async function saveOllamaSettings() {
-  const url = document.getElementById("ollama-url").value;
-  const model = document.getElementById("ollama-model").value;
-  const btn = document.getElementById("save-ollama-settings");
-  if (!url) { showNotification("Ollama URL is required", "error"); return; }
-  if (!model) { showNotification("Please select a model", "error"); return; }
-
-  btn.disabled = true;
-  btn.textContent = "Saving...";
-  try {
-    const response = await fetch("/api/ollama/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, model }),
-    });
-    const data = await response.json();
-    if (data.success) {
-      showNotification(`Settings saved — using model: ${data.model}`, "success");
-      checkOllamaStatus();
-    } else {
-      showNotification("Failed to save settings", "error");
+  const url = $("st-ollama-url").value;
+  const model = $("st-ollama-model").value;
+  if (!url) { toast("Ollama URL is required", "error"); return; }
+  if (!model) { toast("Please select a model", "error"); return; }
+  await withLoading("st-ollama-save", async () => {
+    try {
+      const data = await api("POST", "/api/ollama/config", { url, model });
+      if (data.success) {
+        toast(`Settings saved. Using model: ${data.model}`, "success");
+        checkOllamaStatus();
+      } else {
+        toast(data.error || "Failed to save settings", "error");
+      }
+    } catch (e) {
+      toast("Error saving settings", "error");
     }
-  } catch (error) {
-    showNotification("Error saving settings", "error");
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Save Settings";
+  });
+}
+
+async function runOllamaDiagnostics() {
+  const out = $("st-ollama-diag-result");
+  await withLoading("st-ollama-diag", async () => {
+    show(out, true);
+    out.className = "result loading";
+    out.innerHTML = '<span class="spinner"></span> Checking Ollama…';
+    try {
+      const d = await api("GET", "/api/ollama/debug");
+      if (d.error && !d.ollama_url) { showAiError("st-ollama-diag-result", d.error); return; }
+      const errors = d.errors || [];
+      const models = d.models_available || [];
+      out.className = errors.length ? "result error" : "result success";
+      out.innerHTML = `
+        <dl class="kv">
+          <dt>URL</dt><dd>${esc(d.ollama_url)}</dd>
+          <dt>Model</dt><dd>${esc(d.model)}</dd>
+          <dt>Timeout</dt><dd>${esc(d.timeout)} s</dd>
+          <dt>Service</dt><dd>${d.service_running ? "running" : "not reachable"}</dd>
+          <dt>Installed models</dt><dd>${models.length ? esc(models.join(", ")) : "none"}</dd>
+        </dl>
+        ${errors.length ? `<ul class="issues">${errors.map((e) => `<li>${esc(e)}</li>`).join("")}</ul>` : "<p>No problems found.</p>"}`;
+    } catch (e) {
+      showAiError("st-ollama-diag-result", "Diagnostics request failed.");
+    }
+  });
+}
+
+// ---------- daemon, services, stats ----------
+
+async function updateDaemonStatus() {
+  try {
+    const data = await api("GET", "/api/daemon/status");
+    const box = $("ov-daemon-status");
+    if (data.running) {
+      const r = data.resources || {};
+      const cpu = r.cpu_percent != null ? r.cpu_percent.toFixed(1) : "?";
+      const mem = r.mem_percent != null ? r.mem_percent.toFixed(1) : "?";
+      const rss = r.rss_mb != null ? r.rss_mb.toFixed(1) : "?";
+      box.className = "status-box running";
+      box.innerHTML = `<span class="dot on"></span><strong>Daemon is running</strong>
+        <span class="muted">${data.pid != null ? `PID ${esc(data.pid)}` : ""}</span>
+        <span class="muted">CPU ${cpu}%</span><span class="muted">Memory ${mem}% (${rss} MB)</span>`;
+    } else {
+      box.className = "status-box stopped";
+      box.innerHTML = '<span class="dot off"></span><strong>Daemon is not running</strong>';
+    }
+    loadServices();
+  } catch (e) {
+    console.error("Error checking daemon status:", e);
   }
 }
 
-// --- Modal ---
-
-function closeModal() {
-  document.getElementById("entry-modal").classList.remove("show");
-  currentEntryId = null;
-}
-
-async function modalDeleteEntry() {
-  if (!currentEntryId) return;
-  if (!confirm("Delete this entry?")) return;
+async function startDaemon() {
   try {
-    const resp = await fetch(`/api/entries/${currentEntryId}`, { method: "DELETE" });
-    const data = await resp.json();
+    const data = await api("POST", "/api/daemon/start");
     if (data.success) {
-      showNotification("Entry deleted", "success");
-      closeModal();
-      loadEntries();
-      updateStats();
+      toast(data.already_running ? `Already running (PID ${data.pid})` : `Daemon started (PID ${data.pid})`, data.already_running ? "info" : "success");
+      updateDaemonStatus();
     } else {
-      showNotification("Failed to delete entry", "error");
+      toast(data.error || "Failed to start daemon", "error");
     }
   } catch (e) {
-    showNotification("Error deleting entry", "error");
+    toast("Error starting daemon", "error");
   }
 }
 
-// --- DB Info ---
-
-async function loadDbInfo() {
-  const container = document.getElementById("db-info");
-  if (!container) return;
+async function stopDaemon() {
   try {
-    const resp = await fetch("/api/db/info");
-    const data = await resp.json();
-    container.innerHTML = `
-      <div class="db-info-row"><span class="db-label">Location</span> <span class="db-value">${escapeHtml(data.path)}</span></div>
-      <div class="db-info-row"><span class="db-label">Size</span> <span class="db-value">${data.size_kb.toFixed(1)} KB (${data.size_mb.toFixed(2)} MB)</span></div>
-      <div class="db-info-row"><span class="db-label">Status</span> <span class="db-value" style="color:${data.exists ? "var(--success)" : "var(--danger)"};">${data.exists ? "✓ Available" : "✗ Not found"}</span></div>
-    `;
+    const data = await api("POST", "/api/daemon/stop");
+    if (data.success) {
+      toast(data.already_stopped ? "Daemon is not running" : `Daemon stopped (PID ${data.pid})`, data.already_stopped ? "info" : "success");
+      updateDaemonStatus();
+    } else {
+      toast(data.error || "Failed to stop daemon", "error");
+    }
   } catch (e) {
-    container.innerHTML = '<div class="db-info-row"><span class="db-value">Error loading database info</span></div>';
+    toast("Error stopping daemon", "error");
   }
 }
 
-// --- Meetings ---
+async function meetingDaemon(fn) {
+  await fn();
+  loadMeetingsTab();
+  loadServices();
+}
 
-async function fetchMeetingStatus() {
-  const resp = await fetch("/api/meetings/status");
-  return await resp.json();
+async function updateStats() {
+  try {
+    const d = await api("GET", "/api/stats");
+    $("ov-stat-total").textContent = d.total_entries || 0;
+    $("ov-stat-text").textContent = d.text_entries || 0;
+    $("ov-stat-image").textContent = d.image_entries || 0;
+    $("ov-stat-size").textContent = (d.total_size_mb || 0).toFixed(2) + " MB";
+  } catch (e) {
+    console.error("Error loading statistics:", e);
+  }
 }
 
 async function loadServices() {
-  const el = document.getElementById("services-list");
-  if (!el) return;
+  const el = $("ov-services");
   try {
-    const data = await fetchMeetingStatus();
-    const dot = (on) => `<span class="svc-dot ${on ? "on" : "off"}"></span>`;
-    const rows = (data.subsystems || [])
-      .map(
-        (s) =>
-          `<div class="svc-row">${dot(s.running)}<span class="svc-name">${escapeHtml(s.name)}</span>` +
-          `<span class="svc-state">${s.running ? "running" : "stopped"}</span></div>`
-      )
-      .join("");
-    const daemonLine = data.daemon_running
-      ? `Daemon running (PID ${data.pid})`
-      : "Daemon stopped — start it to run these services";
-    el.innerHTML = `<div class="svc-daemon">${escapeHtml(daemonLine)}</div>${rows}`;
+    const data = await api("GET", "/api/meetings/status");
+    const rows = (data.subsystems || []).map((s) =>
+      `<div class="svc-row"><span class="dot ${s.running ? "on" : "off"}"></span><span>${esc(s.name)}</span><span class="muted">${s.running ? "running" : "stopped"}</span></div>`).join("");
+    const line = data.daemon_running ? `Daemon running (PID ${data.pid})` : "Daemon stopped. Start it to run these services.";
+    el.innerHTML = `<p class="muted">${esc(line)}</p>${rows}`;
   } catch (e) {
-    el.innerHTML =
-      '<div style="color:var(--text-muted);text-align:center;padding:8px;">Error loading services</div>';
+    el.innerHTML = '<p class="muted">Error loading services</p>';
   }
 }
+
+// ---------- clipboard entries ----------
+
+function entryRow(e, compact) {
+  entryCache.set(e.id, e);
+  const imageUrl = e.image_url || (e.image_path ? `/api/images/${e.image_path}` : "");
+  const ts = fmtDate(e.timestamp);
+  const size = e.size_kb ? e.size_kb.toFixed(1) + " KB" : "";
+  const text = e.content || e.preview || "";
+  let preview;
+  if (e.type === "text") preview = `<div class="preview">${esc(text.substring(0, compact ? 120 : 200))}</div>`;
+  else if (imageUrl) preview = `<div class="preview"><img class="thumb" src="${esc(imageUrl)}" alt="Clipboard image" loading="lazy" /></div>`;
+  else preview = `<div class="preview">Image: ${esc(e.image_path || "")}</div>`;
+  const pinLabel = e.pinned ? "Unpin" : "Pin to top";
+  const acts = [
+    ibtn("entry-view", "View entry", "eye", `data-id="${e.id}"`),
+    e.type === "text" ? ibtn("entry-copy", "Copy text", "copy", `data-id="${e.id}"`) : "",
+    e.type === "text" ? ibtn("entry-explain", "Explain with AI", "bulb", `data-id="${e.id}"`) : "",
+    ibtn("entry-pin", pinLabel, "pin", `data-id="${e.id}"`, e.pinned ? "active" : ""),
+    ibtn("entry-delete", "Delete entry", "trash", `data-id="${e.id}"`, "danger"),
+  ].join("");
+  return `<article class="item ${e.type}${e.pinned ? " pinned" : ""}">
+    <div class="item-head">
+      <div class="item-meta"><span class="badge ${esc(e.type)}">${esc(e.type)}</span>${e.pinned ? '<span class="badge pin">pinned</span>' : ""}<span class="muted">${esc(ts)}</span><span class="muted">${size}</span></div>
+      <div class="actions">${acts}</div>
+    </div>${preview}</article>`;
+}
+
+function groupByPinned(items, render, allLabel) {
+  const pinned = items.filter((x) => x.pinned);
+  const rest = items.filter((x) => !x.pinned);
+  let html = "";
+  if (pinned.length) html += `<h3 class="group">Pinned</h3>` + pinned.map(render).join("");
+  if (rest.length) {
+    if (pinned.length) html += `<h3 class="group">${allLabel}</h3>`;
+    html += rest.map(render).join("");
+  }
+  return html;
+}
+
+function entryQuery() {
+  const q = {
+    limit: $("cb-limit").value || 50,
+    pinned: $("cb-pinned").value || "all",
+    sort: $("cb-sort").value || "date",
+  };
+  const type = $("cb-type").value;
+  let s = `limit=${encodeURIComponent(q.limit)}&pinned=${q.pinned}&sort=${q.sort}`;
+  if (type) s += `&type=${type}`;
+  return s;
+}
+
+async function loadEntries() {
+  const list = $("cb-list"), count = $("cb-count");
+  try {
+    const data = await api("GET", `/api/entries?${entryQuery()}`);
+    if (!data.entries || data.entries.length === 0) {
+      list.innerHTML = emptyHtml("No entries found");
+      count.textContent = "";
+      return;
+    }
+    count.textContent = `${data.entries.length} entries shown`;
+    list.innerHTML = groupByPinned(data.entries, (e) => entryRow(e, false), "All entries");
+  } catch (e) {
+    list.innerHTML = emptyHtml("Error loading entries");
+  }
+}
+
+async function searchEntries() {
+  const query = $("cb-search").value.trim();
+  if (!query) { loadEntries(); return; }
+  const list = $("cb-list"), count = $("cb-count");
+  try {
+    const data = await api("GET", `/api/entries/search?q=${encodeURIComponent(query)}&${entryQuery()}`);
+    if (!data.entries || data.entries.length === 0) {
+      list.innerHTML = emptyHtml(`No entries matching "${esc(query)}"`);
+      count.textContent = "";
+      return;
+    }
+    count.textContent = `${data.entries.length} results for "${query}"`;
+    list.innerHTML = groupByPinned(data.entries, (e) => entryRow(e, false), "All entries");
+  } catch (e) {
+    list.innerHTML = emptyHtml("Error searching entries");
+  }
+}
+
+async function loadRecentEntries() {
+  const box = $("ov-recent");
+  try {
+    const data = await api("GET", "/api/entries?limit=5");
+    if (!data.entries || data.entries.length === 0) {
+      box.innerHTML = emptyHtml("No entries yet. Copy something to get started.");
+      return;
+    }
+    box.innerHTML = data.entries.map((e) => entryRow(e, true)).join("");
+  } catch (e) {
+    box.innerHTML = emptyHtml("Error loading entries");
+  }
+}
+
+function refreshEntryViews() {
+  loadEntries();
+  loadRecentEntries();
+  updateStats();
+}
+
+async function viewEntryById(id) {
+  openViewer(`Entry #${id}`, "text", { entryId: id });
+  $("dlg-text").textContent = "Loading…";
+  viewerText = "";
+  try {
+    const data = await api("GET", `/api/entries/${id}`);
+    if (data.error) throw new Error(data.error);
+    $("dlg-title").textContent = `Entry #${id} (${data.type})`;
+    if (data.type === "image" && data.image_url) {
+      show($("dlg-text"), false);
+      show($("dlg-image"), true);
+      $("dlg-image").innerHTML = `<img src="${esc(data.image_url)}" alt="Clipboard image" />`;
+      show($("dlg-copy"), false);
+      show($("dlg-explain"), false);
+    } else {
+      viewerText = data.content || data.preview || "";
+      $("dlg-text").textContent = viewerText || "(empty)";
+      show($("dlg-copy"), !!viewerText);
+      show($("dlg-explain"), !!viewerText);
+    }
+  } catch (e) {
+    $("dlg-text").textContent = "Could not load entry content.";
+  }
+}
+
+async function deleteEntry(id, fromViewer) {
+  if (!(await confirmDialog("Delete this entry?"))) return;
+  try {
+    const data = await api("DELETE", `/api/entries/${id}`);
+    if (data.success) {
+      toast("Entry deleted", "success");
+      if (fromViewer) closeViewer();
+      refreshEntryViews();
+    } else {
+      toast("Failed to delete entry", "error");
+    }
+  } catch (e) {
+    toast("Error deleting entry", "error");
+  }
+}
+
+async function togglePin(id) {
+  try {
+    const data = await api("POST", `/api/entries/${id}/pin`);
+    if (data.success) {
+      toast(data.pinned ? "Pinned to top" : "Unpinned", "success");
+      loadEntries();
+      loadRecentEntries();
+    } else {
+      toast("Failed to toggle pin", "error");
+    }
+  } catch (e) {
+    toast("Error toggling pin", "error");
+  }
+}
+
+async function deleteByType(type) {
+  if (!(await confirmDialog(`Delete all ${type} entries? This cannot be undone.`))) return;
+  try {
+    const data = await api("DELETE", `/api/entries/by-type/${type}`);
+    if (data.success) {
+      toast(`Deleted ${data.deleted} ${type} entries`, "success");
+      refreshEntryViews();
+    } else {
+      toast("Failed to delete entries", "error");
+    }
+  } catch (e) {
+    toast("Error deleting entries", "error");
+  }
+}
+
+async function deleteAll() {
+  if (!(await confirmDialog("Delete ALL entries? This cannot be undone."))) return;
+  if (!(await confirmDialog("Are you really sure? This will remove all clipboard history.", "Yes, delete everything"))) return;
+  try {
+    const data = await api("DELETE", "/api/entries/clear-all");
+    if (data.success) {
+      toast(`Deleted all ${data.deleted} entries`, "success");
+      refreshEntryViews();
+    } else {
+      toast("Failed to clear entries", "error");
+    }
+  } catch (e) {
+    toast("Error clearing entries", "error");
+  }
+}
+
+// Explain: POST content, then poll the session into the viewer dialog.
+async function explainText(content, title) {
+  if (!content) return;
+  const res = $("dlg-result");
+  if (!$("dlg-viewer").open) {
+    openViewer(title || "Explain", "text", { copy: true });
+    $("dlg-text").textContent = content;
+    viewerText = content;
+  }
+  show(res, true);
+  res.className = "result loading";
+  res.innerHTML = 'Asking the model… <span class="spinner"></span>';
+  await startExplain(content, "dlg-result");
+}
+
+async function startExplain(content, resultId) {
+  try {
+    const data = await api("POST", "/api/summary/explain", { content, type: "text" });
+    if (data.error) { showAiError(resultId, data.error); return; }
+    if (!data.ollama_available) { showOllamaUnavailable(resultId); return; }
+    if (!data.session_id) { showAiError(resultId, "Could not start explanation."); return; }
+    pollStatus(data.session_id, resultId, "explain", data);
+  } catch (e) {
+    showAiError(resultId, "Request failed.");
+  }
+}
+
+// ---------- commands ----------
+
+async function checkCommandHookStatus() {
+  const badge = $("cmd-status");
+  try {
+    const data = await api("GET", "/api/commands/stats");
+    if (data.total_unique_commands !== undefined) {
+      badge.className = "pill ok";
+      badge.textContent = `${data.total_runs || 0} runs, ${data.total_unique_commands || 0} unique`;
+    } else {
+      badge.className = "pill warn";
+      badge.textContent = "Hook not capturing";
+    }
+  } catch (e) {
+    badge.className = "pill bad";
+    badge.textContent = "Daemon not running";
+  }
+}
+
+function commandRow(cmd) {
+  const ok = cmd.exit_code === 0;
+  return `<article class="item command${cmd.pinned ? " pinned" : ""}">
+    <div class="item-head">
+      <div class="item-meta">
+        <span class="badge command">cmd</span>${cmd.pinned ? '<span class="badge pin">pinned</span>' : ""}
+        <span class="badge ${ok ? "ok" : "bad"}" title="Exit code">${ok ? "exit 0" : "exit " + esc(cmd.exit_code == null ? "?" : cmd.exit_code)}</span>
+        <span class="muted" title="Last run">${esc(fmtDate(cmd.last_run))}</span>
+        <span class="muted" title="Times run">x${esc(cmd.run_count)}</span>
+      </div>
+      <div class="actions">
+        ${ibtn("command-copy", "Copy command", "copy", `data-id="${cmd.id}"`)}
+        ${ibtn("command-pin", cmd.pinned ? "Unpin" : "Pin to top", "pin", `data-id="${cmd.id}"`, cmd.pinned ? "active" : "")}
+        ${ibtn("command-delete", "Delete command", "trash", `data-id="${cmd.id}"`, "danger")}
+      </div>
+    </div>
+    <div class="cmdline"><code>${esc(cmd.command)}</code></div>
+    ${cmd.working_dir ? `<div class="muted cwd" title="Working directory">${esc(cmd.working_dir)}</div>` : ""}
+  </article>`;
+}
+
+const commandCache = new Map();
+function renderCommands(entries) {
+  entries.forEach((c) => commandCache.set(c.id, c));
+  return groupByPinned(entries, commandRow, "All commands");
+}
+
+async function loadCommands() {
+  const list = $("cmd-list");
+  try {
+    const limit = $("cmd-limit").value || 50;
+    const sort = $("cmd-sort").value || "last_run";
+    const pinned = $("cmd-pinned").value || "all";
+    const data = await api("GET", `/api/commands?limit=${encodeURIComponent(limit)}&sort=${sort}&pinned=${pinned}`);
+    if (!data.entries || data.entries.length === 0) {
+      list.innerHTML = emptyHtml("No commands captured yet. Install the shell hook: <code>clipboardcop shell install</code>");
+      return;
+    }
+    list.innerHTML = renderCommands(data.entries);
+  } catch (e) {
+    list.innerHTML = emptyHtml("Error loading commands");
+  }
+}
+
+async function searchCommands() {
+  const query = $("cmd-search").value.trim();
+  if (!query) { loadCommands(); return; }
+  const list = $("cmd-list");
+  try {
+    const limit = $("cmd-limit").value || 50;
+    const pinned = $("cmd-pinned").value || "all";
+    const sort = $("cmd-sort").value || "last_run";
+    const data = await api("GET", `/api/commands/search?q=${encodeURIComponent(query)}&limit=${encodeURIComponent(limit)}&pinned=${pinned}&sort=${sort}`);
+    if (!data.entries || data.entries.length === 0) {
+      list.innerHTML = emptyHtml(`No commands matching "${esc(query)}"`);
+      return;
+    }
+    list.innerHTML = renderCommands(data.entries);
+  } catch (e) {
+    list.innerHTML = emptyHtml("Error searching commands");
+  }
+}
+
+async function deleteAllCommands() {
+  if (!(await confirmDialog("Delete ALL captured commands? This cannot be undone."))) return;
+  if (!(await confirmDialog("Are you really sure?", "Yes, delete everything"))) return;
+  try {
+    const data = await api("DELETE", "/api/commands/clear-all");
+    if (data.success) {
+      toast(`Deleted all ${data.deleted} commands`, "success");
+      loadCommands();
+      checkCommandHookStatus();
+    } else {
+      toast("Failed to delete commands", "error");
+    }
+  } catch (e) {
+    toast("Error deleting commands", "error");
+  }
+}
+
+async function deleteCommandById(id) {
+  if (!(await confirmDialog("Delete this command entry?"))) return;
+  try {
+    const data = await api("DELETE", `/api/commands/${id}`);
+    if (data.success) {
+      toast("Command deleted", "success");
+      loadCommands();
+      checkCommandHookStatus();
+    } else {
+      toast("Failed to delete command", "error");
+    }
+  } catch (e) {
+    toast("Error deleting command", "error");
+  }
+}
+
+async function togglePinCommand(id) {
+  try {
+    const data = await api("POST", `/api/commands/${id}/pin`);
+    if (data.success) {
+      toast(data.pinned ? "Pinned to top" : "Unpinned", "success");
+      loadCommands();
+    } else {
+      toast("Failed to toggle pin", "error");
+    }
+  } catch (e) {
+    toast("Error toggling pin", "error");
+  }
+}
+
+// ---------- summaries ----------
+
+async function getDailySummary(date, resultId) {
+  showGenerating(resultId, "Loading daily summary…");
+  try {
+    const data = await api("GET", `/api/summary/daily/${encodeURIComponent(date)}`);
+    if (data.error) { showAiError(resultId, data.error); return; }
+    if (!data.ollama_available) { showOllamaUnavailable(resultId); return; }
+    const div = $(resultId);
+    div.className = "result success";
+    div.innerHTML = `<div class="result-head"><strong>Daily summary: ${esc(date)}</strong><span class="meta">${data.entry_count} entries</span></div>${statsRow(data)}
+      <div class="generating"><span class="spinner"></span> Generating AI insights…</div>`;
+    if (data.session_id) pollStatus(data.session_id, resultId, "daily_summary", data);
+  } catch (e) {
+    showAiError(resultId, "Error loading daily summary");
+  }
+}
+
+async function getWeeklySummary(date, days, resultId) {
+  showGenerating(resultId, "Loading weekly summary…");
+  try {
+    const data = await api("GET", `/api/summary/weekly/${encodeURIComponent(date)}?days=${encodeURIComponent(days || 7)}`);
+    if (data.error) { showAiError(resultId, data.error); return; }
+    if (!data.ollama_available) { showOllamaUnavailable(resultId); return; }
+    const div = $(resultId);
+    div.className = "result success";
+    div.innerHTML = `<div class="result-head"><strong>Weekly summary: ${esc(data.start_date)} to ${esc(data.end_date)}</strong><span class="meta">${data.entry_count} entries</span></div>${statsRow(data)}
+      <div class="generating"><span class="spinner"></span> Generating AI insights…</div>`;
+    if (data.session_id) pollStatus(data.session_id, resultId, "weekly_summary", data);
+  } catch (e) {
+    showAiError(resultId, "Error loading weekly summary");
+  }
+}
+
+async function analyzeEntries(limit, resultId) {
+  showGenerating(resultId, "Analyzing entries…");
+  try {
+    const data = await api("POST", "/api/summary/analyze", { limit: parseInt(limit, 10) });
+    if (data.error) { showAiError(resultId, data.error); return; }
+    if (!data.ollama_available) { showOllamaUnavailable(resultId, "Ollama is not available. Ensure the service is running."); return; }
+    if (data.session_id) pollStatus(data.session_id, resultId, "analyze", data);
+    else showOllamaUnavailable(resultId, "No entries to analyze yet.");
+  } catch (e) {
+    showAiError(resultId, "Error analyzing entries");
+  }
+}
+
+// Connector pickers shared by Summaries and Chat.
+async function fetchConnectorList() {
+  try {
+    return (await api("GET", "/api/connectors")).connectors || [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function fillConnectorSelect(sel, conns, includeNone) {
+  const none = includeNone ? '<option value="">None (just chat)</option>' : "";
+  sel.innerHTML = none + conns
+    .map((c) => `<option value="${esc(c.id)}" title="${esc(c.description || "")}">${esc(c.label)}</option>`).join("");
+}
+
+async function fillItemsSelect(cid, itemSel, hint) {
+  itemSel.innerHTML = "";
+  if (!cid) { hint.textContent = ""; return; }
+  try {
+    const items = (await api("GET", `/api/connectors/${encodeURIComponent(cid)}/items?limit=50`)).items || [];
+    itemSel.innerHTML = items
+      .map((i) => `<option value="${esc(i.id)}">${esc(i.label)}${i.sublabel ? " - " + esc(i.sublabel) : ""}</option>`).join("");
+    hint.textContent = items.length
+      ? `${items.length} available. Select several with Ctrl/Cmd-click; none selected uses the latest 10.`
+      : "No items yet";
+  } catch (e) {
+    hint.textContent = "Could not load items";
+  }
+}
+
+// Multi-select gives {ids:[...]}; nothing selected gives {} (connector default of 10).
+function pickerParams(itemSel) {
+  const ids = Array.from(itemSel.selectedOptions).map((o) => o.value).filter(Boolean);
+  return ids.length ? { ids } : {};
+}
+
+async function loadSummarizeConnectors() {
+  const sel = $("sm-connector");
+  if (summarizeConnectorsLoaded) return;
+  const conns = await fetchConnectorList();
+  fillConnectorSelect(sel, conns, false);
+  summarizeConnectorsLoaded = true;
+  onSummarizeConnectorChange(sel.value);
+}
+
+function onSummarizeConnectorChange(cid) {
+  return fillItemsSelect(cid, $("sm-items"), $("sm-hint"));
+}
+
+async function runSummarize() {
+  const cid = $("sm-connector").value;
+  if (!cid) { toast("Pick a context", "error"); return; }
+  const params = pickerParams($("sm-items"));
+  showGenerating("sm-summarize-result", "Summarizing…");
+  try {
+    const data = await api("POST", "/api/summarize", { connector: cid, params });
+    if (data.error) { showAiError("sm-summarize-result", data.error); return; }
+    if (!data.ollama_available) { showAiError("sm-summarize-result", "Ollama is not available."); return; }
+    if (!data.session_id) { showAiError("sm-summarize-result", "Could not start summary."); return; }
+    pollStatus(data.session_id, "sm-summarize-result", "summarize", { context_title: data.context_title });
+  } catch (e) {
+    showAiError("sm-summarize-result", "Request failed.");
+  }
+}
+
+// ---------- chat ----------
+
+async function loadChatTab() {
+  checkOllamaStatus();
+  if (!chatConnectorsLoaded) {
+    const sel = $("ch-connector");
+    fillConnectorSelect(sel, await fetchConnectorList(), true);
+    chatConnectorsLoaded = true;
+    onChatConnectorChange(sel.value);
+  }
+}
+
+async function onChatConnectorChange(cid) {
+  show($("ch-item-wrap"), !!cid);
+  await fillItemsSelect(cid, $("ch-items"), $("ch-hint"));
+}
+
+function appendChatMessage(role, text, cls) {
+  const box = $("ch-messages");
+  const empty = box.querySelector(".empty");
+  if (empty) empty.remove();
+  const el = document.createElement("div");
+  el.className = `chat-msg ${role}${cls ? " " + cls : ""}`;
+  el.textContent = text;
+  box.appendChild(el);
+  box.scrollTop = box.scrollHeight;
+  return el;
+}
+
+async function sendChat() {
+  const input = $("ch-input");
+  const question = (input.value || "").trim();
+  if (!question) return;
+  const connector = $("ch-connector").value;
+  const params = pickerParams($("ch-items"));
+
+  input.value = "";
+  appendChatMessage("user", question);
+  const pending = appendChatMessage("assistant", "Thinking…", "pending");
+  const fail = (msg) => { pending.className = "chat-msg assistant error"; pending.textContent = msg; };
+
+  try {
+    const data = await api("POST", "/api/chat", { connector, params, question, history: chatHistory });
+    if (data.error) { fail(data.error); return; }
+    if (!data.ollama_available) { fail("Ollama is not available. Start it and set a model in Settings."); return; }
+    if (!data.session_id) { fail("Could not start chat."); return; }
+    if (data.context_title) {
+      const ctx = document.createElement("div");
+      ctx.className = "chat-context";
+      ctx.textContent = "context: " + data.context_title;
+      pending.parentNode.insertBefore(ctx, pending);
+    }
+    chatHistory.push({ role: "user", content: question });
+    pollChat(data.session_id, pending);
+  } catch (e) {
+    fail("Request failed.");
+  }
+}
+
+function pollChat(sessionId, bubble) {
+  const check = async () => {
+    try {
+      const resp = await fetch(`/api/summary/status/${sessionId}`);
+      if (!resp.ok) {
+        if (resp.status === 404) { clearInterval(timer); bubble.className = "chat-msg assistant error"; bubble.textContent = "Session expired."; }
+        return;
+      }
+      const data = await resp.json();
+      if (data.status === "completed") {
+        clearInterval(timer);
+        const answer = data.result || "(no answer)";
+        bubble.className = "chat-msg assistant";
+        bubble.textContent = answer;
+        chatHistory.push({ role: "assistant", content: answer });
+        $("ch-messages").scrollTop = $("ch-messages").scrollHeight;
+      } else if (data.status === "error") {
+        clearInterval(timer);
+        bubble.className = "chat-msg assistant error";
+        bubble.textContent = data.error || "AI failed to answer.";
+      }
+    } catch (e) { /* retry next tick */ }
+  };
+  const timer = setInterval(check, POLL_INTERVAL);
+  check();
+}
+
+function clearChat() {
+  chatHistory = [];
+  $("ch-messages").innerHTML = emptyHtml("Pick a context (or none), then ask a question.");
+}
+
+// ---------- meetings ----------
 
 async function loadMeetingsTab() {
   await loadMeetingStatus();
-  await loadModels();
   await loadTranscripts();
 }
 
-async function loadModels() {
-  const sel = document.getElementById("meeting-model-select");
-  if (!sel) return;
-  try {
-    const resp = await fetch("/api/meetings/models");
-    const data = await resp.json();
-    const models = data.models || [];
-    sel.innerHTML = models
-      .map((m) => `<option value="${m.id}" ${m.id === data.current ? "selected" : ""}>` +
-                  `${escapeHtml(m.label)} — ${m.cached ? "✓ downloaded" : "⬇ " + escapeHtml(m.size)}</option>`)
-      .join("");
-    updateModelHint(models, data.current);
-  } catch (e) {
-    sel.innerHTML = "<option>Could not load models</option>";
-  }
-}
-
-function updateModelHint(models, current) {
-  const hint = document.getElementById("meeting-model-hint");
-  const dlBtn = document.getElementById("meeting-model-download-btn");
-  const delBtn = document.getElementById("meeting-model-delete-btn");
-  if (!hint) return;
-  const m = (models || []).find((x) => x.id === current);
-  if (m && !m.cached) {
-    hint.textContent = `Not downloaded — ${m.size}`;
-    if (dlBtn) { dlBtn.style.display = ""; dlBtn.disabled = false; dlBtn.textContent = "⬇ Download"; }
-    if (delBtn) delBtn.style.display = "none";
-  } else if (m && m.cached) {
-    hint.textContent = "Downloaded ✓";
-    if (dlBtn) dlBtn.style.display = "none";
-    if (delBtn) { delBtn.style.display = ""; delBtn.disabled = false; }
-  } else {
-    hint.textContent = "";
-    if (dlBtn) dlBtn.style.display = "none";
-    if (delBtn) delBtn.style.display = "none";
-  }
-}
-
-async function downloadMeetingModel() {
-  const sel = document.getElementById("meeting-model-select");
-  const dlBtn = document.getElementById("meeting-model-download-btn");
-  if (!sel || !dlBtn) return;
-  const modelId = sel.value;
-  if (!modelId) return;
-  dlBtn.disabled = true;
-  dlBtn.textContent = "⏳ Downloading…";
-  try {
-    const resp = await fetch("/api/meetings/models/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: modelId }),
-    });
-    const data = await resp.json();
-    if (data.success) {
-      showNotification(data.message || "Model downloaded", "success");
-    } else {
-      showNotification(data.error || "Download failed", "error");
-    }
-  } catch (e) {
-    showNotification("Error downloading model", "error");
-  }
-  dlBtn.disabled = false;
-  dlBtn.textContent = "⬇ Download";
-  await loadModels();
-}
-
-async function deleteMeetingModel() {
-  const sel = document.getElementById("meeting-model-select");
-  const delBtn = document.getElementById("meeting-model-delete-btn");
-  if (!sel || !delBtn) return;
-  const modelId = sel.value;
-  if (!modelId) return;
-  if (!confirm(`Delete cached model "${modelId}"? You can download it again later.`)) return;
-  delBtn.disabled = true;
-  delBtn.textContent = "⏳ Deleting…";
-  try {
-    const resp = await fetch("/api/meetings/models/delete", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: modelId }),
-    });
-    const data = await resp.json();
-    if (data.success) {
-      showNotification(data.message || "Model deleted", "success");
-    } else {
-      showNotification(data.error || "Delete failed", "error");
-    }
-  } catch (e) {
-    showNotification("Error deleting model", "error");
-  }
-  delBtn.disabled = false;
-  delBtn.textContent = "🗑 Delete";
-  await loadModels();
-}
-
-async function setMeetingModel(model) {
-  try {
-    const resp = await fetch("/api/meetings/model", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model }),
-    });
-    const data = await resp.json();
-    if (data.success) showNotification(`Model set to ${data.model}`, "success");
-    else showNotification(data.error || "Failed to set model", "error");
-  } catch (e) {
-    showNotification("Error setting model", "error");
-  }
-  loadModels();
-}
-
 async function loadMeetingStatus() {
-  const statusEl = document.getElementById("meeting-recording-status");
-  const recBtn = document.getElementById("meeting-record-start");
-  const stopBtn = document.getElementById("meeting-record-stop");
-  const deps = document.getElementById("meeting-deps");
-  const micWarn = document.getElementById("meeting-mic-warning");
+  const statusEl = $("mt-rec-status");
   try {
-    const data = await fetchMeetingStatus();
+    const data = await api("GET", "/api/meetings/status");
 
-    const sel = document.getElementById("meeting-engine-select");
-    if (sel) sel.value = data.engine === "whisper" ? "whisper" : "none";
+    $("st-engine").value = data.engine === "whisper" ? "whisper" : "none";
+    $("st-debug").checked = !!data.debug;
+    $("st-debug-hint").textContent = data.debug ? `Saving to ${data.debug_dir || "debug/"}` : "";
 
-    const dbgToggle = document.getElementById("meeting-debug-toggle");
-    if (dbgToggle) dbgToggle.checked = !!data.debug;
-    const dbgHint = document.getElementById("meeting-debug-hint");
-    if (dbgHint) dbgHint.textContent = data.debug ? `Saving to ${data.debug_dir || "debug/"}` : "";
+    $("mt-rec-start").disabled = !!(data.manual_recording || data.processing || !data.daemon_running);
+    $("mt-rec-stop").disabled = !data.manual_recording;
 
-    if (recBtn) recBtn.disabled = !!(data.manual_recording || data.processing || !data.daemon_running);
-    if (stopBtn) stopBtn.disabled = !data.manual_recording;
-
-    if (statusEl) {
-      if (data.manual_recording) {
-        statusEl.className = "badge badge-success";
-        statusEl.innerHTML = `🔴 Recording${data.current_meeting ? ": " + escapeHtml(data.current_meeting) : ""}`;
-      } else if (data.processing) {
-        statusEl.className = "badge badge-warning";
-        statusEl.innerHTML = '<span class="spinner"></span> Transcribing…';
-      } else if (!data.daemon_running) {
-        statusEl.className = "badge badge-error";
-        statusEl.textContent = "Daemon stopped";
-      } else {
-        statusEl.className = "badge badge-info";
-        statusEl.textContent = "Idle";
-      }
+    if (data.manual_recording) {
+      statusEl.className = "pill bad";
+      statusEl.textContent = `Recording${data.current_meeting ? ": " + data.current_meeting : ""}`;
+    } else if (data.processing) {
+      statusEl.className = "pill warn";
+      statusEl.innerHTML = '<span class="spinner"></span> Transcribing…';
+    } else if (!data.daemon_running) {
+      statusEl.className = "pill bad";
+      statusEl.textContent = "Daemon stopped";
+    } else {
+      statusEl.className = "pill";
+      statusEl.textContent = "Idle";
     }
-
     ensureProcessingPoll(data.processing);
 
-    // Setup readiness
-    if (deps) {
-      const env = data.environment || {};
-      const backends = env.whisper_backends || [];
-      const mark = (ok) => (ok ? '<span class="dep-badge ok">✓</span>' : '<span class="dep-badge no">✗</span>');
-      deps.innerHTML = `
-        <div class="dep-row">${mark(env.sounddevice)}<span>sounddevice (microphone)</span></div>
-        <div class="dep-row">${mark(env.audiotee)}<span>AudioTee (far-end / system audio)</span></div>
-        <div class="dep-row">${mark(env.numpy)}<span>numpy (audio conversion)</span></div>
-        <div class="dep-row">${mark(backends.length > 0)}<span>Whisper backend: ${backends.length ? escapeHtml(backends.join(", ")) : "none installed"}</span></div>
-        <div style="margin-top:8px;font-size:0.82em;color:var(--text-secondary);">
-          ${env.ready ? "Libraries ready." : "Missing dependencies — see MEETINGS.md."}
-        </div>
-      `;
+    const env = data.environment || {};
+    const backends = env.whisper_backends || [];
+    const mark = (ok) => `<span class="badge ${ok ? "ok" : "bad"}">${ok ? "ok" : "missing"}</span>`;
+    $("st-deps").innerHTML = `
+      <div class="dep-row">${mark(env.sounddevice)}<span>sounddevice (microphone)</span></div>
+      <div class="dep-row">${mark(env.audiotee)}<span>AudioTee (system audio)</span></div>
+      <div class="dep-row">${mark(env.numpy)}<span>numpy (audio conversion)</span></div>
+      <div class="dep-row">${mark(backends.length > 0)}<span>Whisper backend: ${backends.length ? esc(backends.join(", ")) : "none installed"}</span></div>
+      <p class="muted">${env.ready ? "Libraries ready." : "Missing dependencies. See MEETINGS.md."}</p>`;
 
-      // Show mic permission warning if sounddevice is installed but might lack access
-      if (env.sounddevice && micWarn) {
-        try {
-          const sdOk = await testMicPermission();
-          micWarn.style.display = sdOk ? "none" : "block";
-        } catch (e) {
-          micWarn.style.display = "none";
-        }
-      } else if (micWarn) {
-        micWarn.style.display = "none";
-      }
-    }
-  } catch (e) {
-    if (statusEl) {
-      statusEl.className = "badge badge-error";
-      statusEl.textContent = "Error loading status";
-    }
-  }
-}
-
-async function testMicPermission() {
-  try {
-    const resp = await fetch("/api/meetings/mic-test");
-    return (await resp.json()).available;
-  } catch (e) {
-    return false;
-  }
-}
-
-async function meetingStartDaemon() {
-  await startDaemon();
-  loadMeetingsTab();
-  loadServices();
-}
-
-async function meetingStopDaemon() {
-  await stopDaemon();
-  loadMeetingsTab();
-  loadServices();
-}
-
-async function setMeetingEngine(engine) {
-  try {
-    const resp = await fetch("/api/meetings/engine", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ engine }),
-    });
-    const data = await resp.json();
-    showNotification(data.success ? `Engine set to ${data.engine}` : (data.error || "Failed to set engine"), data.success ? "success" : "error");
-  } catch (e) {
-    showNotification("Error setting engine", "error");
-  }
-  loadMeetingStatus();
-}
-
-async function setMeetingDebug(enabled) {
-  try {
-    const resp = await fetch("/api/meetings/debug", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
-    });
-    const data = await resp.json();
-    if (data.success) {
-      showNotification(enabled
-        ? "Diagnostic mode on — captured audio + raw model output will be saved per meeting"
-        : "Diagnostic mode off", "success");
+    const warn = $("mt-mic-warning");
+    if (env.sounddevice) {
+      let micOk = true;
+      try { micOk = !!(await api("GET", "/api/meetings/mic-test")).available; } catch (e) { micOk = true; }
+      show(warn, !micOk);
     } else {
-      showNotification(data.error || "Failed to set diagnostic mode", "error");
+      show(warn, false);
     }
   } catch (e) {
-    showNotification("Error setting diagnostic mode", "error");
+    statusEl.className = "pill bad";
+    statusEl.textContent = "Error loading status";
   }
-  loadMeetingStatus();
-}
-
-async function probeSystemAudio() {
-  const btn = document.getElementById("meeting-probe-btn");
-  const out = document.getElementById("meeting-probe-result");
-  const permBtn = document.getElementById("meeting-open-perm-btn");
-  if (btn) btn.disabled = true;
-  if (out) out.innerHTML = '<span class="spinner"></span> Sampling system audio (~3s)…';
-  try {
-    const resp = await fetch("/api/meetings/probe", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ seconds: 3 }),
-    });
-    const d = await resp.json();
-    if (d.error) {
-      out.innerHTML = `<span style="color:var(--danger);">✗ ${escapeHtml(d.error)}</span>`;
-      return;
-    }
-    const silent = d.silent || d.peak === 0;
-    if (silent) {
-      out.innerHTML =
-        '<div style="color:var(--danger);">✗ Silent — the far end won\'t be transcribed.</div>' +
-        '<div style="color:var(--text-secondary);margin-top:4px;">Grant the system-audio permission below, then quit &amp; reopen your terminal and restart the daemon.</div>';
-      if (permBtn) permBtn.style.display = "";
-    } else {
-      out.innerHTML = `<div style="color:var(--success);">✓ Capturing system audio (peak ${d.peak}).</div>`;
-      if (permBtn) permBtn.style.display = "none";
-    }
-    if (d.note) out.innerHTML += `<div style="color:var(--text-muted);margin-top:4px;">${escapeHtml(d.note)}</div>`;
-  } catch (e) {
-    out.innerHTML = '<span style="color:var(--danger);">✗ Probe failed.</span>';
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function openPermissionSettings() {
-  try {
-    const resp = await fetch("/api/meetings/open-permission-settings", { method: "POST" });
-    const d = await resp.json();
-    if (d.success) {
-      showNotification("Opened Screen Recording settings — enable your terminal/daemon app, then restart it", "success");
-    } else {
-      showNotification(d.error || "Could not open settings", "error");
-    }
-  } catch (e) {
-    showNotification("Could not open settings", "error");
-  }
-}
-
-async function startRecording() {
-  try {
-    const resp = await fetch("/api/meetings/record/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    const data = await resp.json();
-    if (data.error) {
-      showNotification(data.error, "error");
-    } else {
-      showNotification("Recording started", "success");
-    }
-  } catch (e) {
-    showNotification("Error starting recording", "error");
-  }
-  loadMeetingStatus();
-}
-
-async function stopRecording() {
-  try {
-    const resp = await fetch("/api/meetings/record/stop", { method: "POST" });
-    const data = await resp.json();
-    if (data.error) {
-      showNotification(data.error, "error");
-    } else {
-      showNotification("Stopped — transcribing in the background…", "info");
-    }
-  } catch (e) {
-    showNotification("Error stopping recording", "error");
-  }
-  loadMeetingStatus();
 }
 
 // Poll every 5s while a transcription runs; when it finishes, refresh the list.
@@ -1492,437 +1125,381 @@ function ensureProcessingPoll(isProcessing) {
   }
 }
 
-async function loadTranscripts() {
-  const list = document.getElementById("transcripts-list");
-  if (!list) return;
+async function startRecording() {
   try {
-    const resp = await fetch("/api/meetings/transcripts?limit=100");
-    const data = await resp.json();
+    const data = await api("POST", "/api/meetings/record/start", {});
+    if (data.error) toast(data.error, "error");
+    else toast("Recording started", "success");
+  } catch (e) {
+    toast("Error starting recording", "error");
+  }
+  loadMeetingStatus();
+}
+
+async function stopRecording() {
+  try {
+    const data = await api("POST", "/api/meetings/record/stop");
+    if (data.error) toast(data.error, "error");
+    else toast("Stopped. Transcribing in the background…", "info");
+  } catch (e) {
+    toast("Error stopping recording", "error");
+  }
+  loadMeetingStatus();
+}
+
+async function loadTranscripts() {
+  const list = $("mt-list");
+  try {
+    const data = await api("GET", "/api/meetings/transcripts?limit=100");
     const items = data.transcripts || [];
     if (items.length === 0) {
-      list.innerHTML =
-        '<div class="empty-state"><div class="empty-icon">🎙️</div><p>No transcripts yet. They appear here after your first recorded meeting.</p></div>';
+      list.innerHTML = emptyHtml("No transcripts yet. They appear here after your first recorded meeting.");
       return;
     }
-    list.innerHTML = items
-      .map((t) => {
-        const kb = t.size != null ? (t.size / 1024).toFixed(1) + " KB" : "";
-        const when = t.modified ? new Date(t.modified).toLocaleString() : "";
-        return `
-          <div class="entry-item">
-            <div class="entry-header">
-              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-                <span class="entry-type-badge">🎙️</span>
-                <span class="entry-timestamp" style="white-space:normal;">${escapeHtml(t.name)}</span>
-              </div>
-              <span class="entry-size-badge">${kb}</span>
-            </div>
-            <div class="entry-preview" style="color:var(--text-muted);font-size:0.8em;">${escapeHtml(when)}</div>
-            <div class="entry-actions">
-              <button class="btn btn-sm btn-ghost transcript-view-btn" data-name="${escapeHtml(t.name)}">View</button>
-              ${t.debug ? `<button class="btn btn-sm btn-ghost transcript-debug-btn" data-name="${escapeHtml(t.name)}">🔎 Debug</button>` : ""}
-              <button class="btn btn-sm btn-ghost transcript-rename-btn" data-name="${escapeHtml(t.name)}">Rename</button>
-              <button class="btn btn-sm btn-danger transcript-delete-btn" data-name="${escapeHtml(t.name)}">Delete</button>
-            </div>
+    list.innerHTML = items.map((t) => {
+      const kb = t.size != null ? (t.size / 1024).toFixed(1) + " KB" : "";
+      const n = `data-name="${esc(t.name)}"`;
+      return `<article class="item">
+        <div class="item-head">
+          <div class="item-meta"><span class="badge">transcript</span><strong class="wrap">${esc(t.name)}</strong></div>
+          <div class="actions">
+            ${ibtn("tr-view", "View transcript", "eye", n)}
+            ${t.debug ? ibtn("tr-debug", "View diagnostics", "activity", n) : ""}
+            ${ibtn("tr-rename", "Rename transcript", "edit", n)}
+            ${ibtn("tr-delete", "Delete transcript", "trash", n, "danger")}
           </div>
-        `;
-      })
-      .join("");
+        </div>
+        <div class="muted">${esc(fmtDate(t.modified))} ${kb ? " - " + kb : ""}</div>
+      </article>`;
+    }).join("");
   } catch (e) {
-    list.innerHTML = '<div class="empty-state"><div class="empty-icon">⚠️</div><p>Error loading transcripts</p></div>';
+    list.innerHTML = emptyHtml("Error loading transcripts");
   }
 }
 
 async function viewTranscript(name) {
-  const modal = document.getElementById("entry-modal");
-  const title = document.getElementById("modal-title");
-  const contentPre = document.getElementById("modal-content-text");
-  const contentHtml = document.getElementById("modal-content-html");
-  const delBtn = document.getElementById("modal-delete-btn");
-  currentEntryId = null;
-  if (delBtn) delBtn.style.display = "none"; // transcripts aren't deletable from here
-  if (contentHtml) { contentHtml.style.display = "none"; contentHtml.innerHTML = ""; }
-  if (contentPre) contentPre.style.display = "";
-  title.textContent = name;
-  contentPre.textContent = "Loading...";
-  modal.classList.add("show");
+  openViewer(name, "text", { copy: true });
+  $("dlg-text").textContent = "Loading…";
+  viewerText = "";
   try {
     const resp = await fetch(`/api/meetings/transcripts/${encodeURIComponent(name)}`);
     if (!resp.ok) throw new Error("not found");
     const data = await resp.json();
-    contentPre.textContent = data.content || "(empty)";
+    viewerText = data.content || "";
+    $("dlg-text").textContent = viewerText || "(empty)";
+    show($("dlg-explain"), !!viewerText);
   } catch (e) {
-    contentPre.textContent = "Could not load transcript.";
+    $("dlg-text").textContent = "Could not load transcript.";
+    show($("dlg-copy"), false);
   }
 }
 
 async function viewDebugBundle(name) {
-  const modal = document.getElementById("entry-modal");
-  const title = document.getElementById("modal-title");
-  const contentPre = document.getElementById("modal-content-text");
-  const contentHtml = document.getElementById("modal-content-html");
-  const delBtn = document.getElementById("modal-delete-btn");
-  currentEntryId = null;
-  if (delBtn) delBtn.style.display = "none";
-  if (contentPre) contentPre.style.display = "none";
-  if (contentHtml) { contentHtml.style.display = "block"; contentHtml.innerHTML = "Loading…"; }
-  title.textContent = "🔎 Diagnostics — " + name;
-  modal.classList.add("show");
+  openViewer(`Diagnostics: ${name}`, "html");
+  const box = $("dlg-html");
+  box.innerHTML = "Loading…";
   try {
-    const resp = await fetch(`/api/meetings/debug-bundle/${encodeURIComponent(name)}`);
-    const data = await resp.json();
+    const data = await api("GET", `/api/meetings/debug-bundle/${encodeURIComponent(name)}`);
     if (!data.exists || !(data.files || []).length) {
-      contentHtml.innerHTML =
-        "<p>No diagnostic bundle for this meeting (it was recorded with diagnostic mode off).</p>";
+      box.innerHTML = "<p>No diagnostic bundle for this meeting (it was recorded with diagnostic mode off).</p>";
       return;
     }
     const base = `/api/meetings/debug-bundle/${encodeURIComponent(data.bundle)}/file/`;
     const audio = data.files.filter((f) => f.kind === "audio");
     const texts = data.files.filter((f) => f.kind === "text");
-    let html =
-      '<p style="color:var(--text-secondary);font-size:0.88em;margin-bottom:8px;">' +
-      "Play the <strong>captured</strong> tracks to hear what was recorded (<em>mic</em> = you, " +
-      "<em>system</em> = the far end). Garbled/silent audio → capture problem; clear audio but wrong " +
-      "text → the model hallucinated.</p>";
+    let html = '<p class="muted">Play the captured tracks to hear what was recorded (mic = you, system = the far end). Garbled or silent audio points to a capture problem; clear audio with wrong text means the model got it wrong.</p>';
     audio.forEach((f) => {
       const url = base + encodeURIComponent(f.name);
-      html +=
-        `<div style="margin:10px 0;">` +
-        `<div style="font-weight:600;font-size:0.88em;">${escapeHtml(f.name)} ` +
-        `<span style="color:var(--text-muted);font-weight:400;">(${(f.size / 1024).toFixed(0)} KB)</span></div>` +
-        `<audio controls preload="none" src="${url}" style="width:100%;margin-top:4px;"></audio>` +
-        `<div><a href="${url}" download class="btn btn-sm btn-ghost">⬇ Download</a></div>` +
-        `</div>`;
+      html += `<div class="diag"><div><strong>${esc(f.name)}</strong> <span class="muted">(${(f.size / 1024).toFixed(0)} KB)</span>
+        <a class="icon-btn" href="${url}" download aria-label="Download ${esc(f.name)}" title="Download">${ico("download")}</a></div>
+        <audio controls preload="none" src="${url}"></audio></div>`;
     });
     for (const f of texts) {
       const url = base + encodeURIComponent(f.name);
       let txt = "";
       try { txt = await (await fetch(url)).text(); } catch (e) { txt = "(could not load)"; }
-      html +=
-        `<div style="margin:14px 0;">` +
-        `<div style="font-weight:600;font-size:0.88em;margin-bottom:4px;">${escapeHtml(f.name)} ` +
-        `<a href="${url}" download class="btn btn-sm btn-ghost">⬇</a></div>` +
-        `<pre style="white-space:pre-wrap;background:var(--bg-secondary);padding:10px;border-radius:6px;` +
-        `font-size:0.78em;max-height:260px;overflow:auto;border:1px solid var(--border);">${escapeHtml(txt)}</pre>` +
-        `</div>`;
+      html += `<div class="diag"><div><strong>${esc(f.name)}</strong>
+        <a class="icon-btn" href="${url}" download aria-label="Download ${esc(f.name)}" title="Download">${ico("download")}</a></div>
+        <pre class="pre small">${esc(txt)}</pre></div>`;
     }
-    contentHtml.innerHTML = html;
+    box.innerHTML = html;
   } catch (e) {
-    contentHtml.innerHTML = "<p>Could not load diagnostics.</p>";
+    box.innerHTML = "<p>Could not load diagnostics.</p>";
   }
 }
 
-// Event delegation for transcript view + rename + delete buttons
-document.addEventListener("click", function (e) {
-  const viewBtn = e.target.closest(".transcript-view-btn");
-  if (viewBtn) { viewTranscript(viewBtn.dataset.name); return; }
-  const debugBtn = e.target.closest(".transcript-debug-btn");
-  if (debugBtn) { viewDebugBundle(debugBtn.dataset.name); return; }
-  const renameBtn = e.target.closest(".transcript-rename-btn");
-  if (renameBtn) { renameTranscript(renameBtn.dataset.name); return; }
-  const delBtn = e.target.closest(".transcript-delete-btn");
-  if (delBtn) { deleteTranscript(delBtn.dataset.name); }
-});
-
 async function deleteTranscript(name) {
-  if (!confirm(`Delete transcript "${name}"? This cannot be undone.`)) return;
+  if (!(await confirmDialog(`Delete transcript "${name}"? This cannot be undone.`))) return;
   try {
-    const resp = await fetch(`/api/meetings/transcripts/${encodeURIComponent(name)}`, { method: "DELETE" });
-    const data = await resp.json();
-    if (data.success) {
-      showNotification("Transcript deleted", "success");
-      loadTranscripts();
-    } else {
-      showNotification(data.error || "Failed to delete transcript", "error");
-    }
+    const data = await api("DELETE", `/api/meetings/transcripts/${encodeURIComponent(name)}`);
+    if (data.success) { toast("Transcript deleted", "success"); loadTranscripts(); }
+    else toast(data.error || "Failed to delete transcript", "error");
   } catch (e) {
-    showNotification("Error deleting transcript", "error");
+    toast("Error deleting transcript", "error");
   }
 }
 
 async function renameTranscript(name) {
-  const newName = prompt("Rename transcript to:", name.replace(/\.txt$/, ""));
-  if (!newName || !newName.trim()) return;
+  const newName = await promptDialog("Rename transcript to", name.replace(/\.txt$/, ""));
+  if (!newName) return;
   try {
-    const resp = await fetch(`/api/meetings/transcripts/${encodeURIComponent(name)}/rename`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: newName.trim() }),
-    });
-    const data = await resp.json();
-    if (data.success) {
-      showNotification(`Renamed to "${data.transcript.name}"`, "success");
-      loadTranscripts();
-    } else {
-      showNotification(data.error || "Failed to rename transcript", "error");
-    }
+    const data = await api("POST", `/api/meetings/transcripts/${encodeURIComponent(name)}/rename`, { name: newName });
+    if (data.success) { toast(`Renamed to "${data.transcript.name}"`, "success"); loadTranscripts(); }
+    else toast(data.error || "Failed to rename transcript", "error");
   } catch (e) {
-    showNotification("Error renaming transcript", "error");
+    toast("Error renaming transcript", "error");
   }
 }
 
-// --- Chat (pluggable connectors) ---
+// ---------- settings: transcription setup (Whisper) ----------
 
-let chatHistory = [];
-let chatConnectorsLoaded = false;
-
-async function loadChatTab() {
-  // Reuse the ollama badge logic for the chat status pill.
+async function loadModels() {
+  const sel = $("st-model");
   try {
-    const resp = await fetch("/api/ollama/status");
-    const data = await resp.json();
-    const badge = document.getElementById("chat-ollama-status");
-    if (badge) {
-      if (data.available) {
-        badge.className = "ollama-badge available";
-        badge.innerHTML = `✓ ${escapeHtml(data.model || "ready")}`;
-      } else {
-        badge.className = "ollama-badge unavailable";
-        badge.innerHTML = "✗ Ollama not available";
-      }
-    }
-  } catch (e) {}
-  if (!chatConnectorsLoaded) await loadChatConnectors();
-}
-
-// Shared connector-picker helpers (used by both Chat and AI Summaries).
-async function fetchConnectorList() {
-  try {
-    const resp = await fetch("/api/connectors");
-    return (await resp.json()).connectors || [];
+    const data = await api("GET", "/api/meetings/models");
+    const models = data.models || [];
+    sel.innerHTML = models.map((m) =>
+      `<option value="${esc(m.id)}" ${m.id === data.current ? "selected" : ""}>${esc(m.label)} - ${m.cached ? "downloaded" : esc(m.size)}</option>`).join("");
+    updateModelHint(models, data.current);
   } catch (e) {
-    return [];
+    sel.innerHTML = "<option>Could not load models</option>";
   }
 }
 
-function fillConnectorSelect(sel, conns, includeNone) {
-  const none = includeNone ? '<option value="">None (just chat)</option>' : "";
-  sel.innerHTML =
-    none +
-    conns
-      .map((c) => `<option value="${escapeHtml(c.id)}" title="${escapeHtml(c.description || "")}">${escapeHtml(c.label)}</option>`)
-      .join("");
+function updateModelHint(models, current) {
+  const hint = $("st-model-hint");
+  const m = (models || []).find((x) => x.id === current);
+  show($("st-model-dl"), !!(m && !m.cached));
+  show($("st-model-del"), !!(m && m.cached));
+  hint.textContent = m ? (m.cached ? "Downloaded" : `Not downloaded (${m.size})`) : "";
 }
 
-async function fillItemsSelect(cid, itemSel, hint) {
-  if (!itemSel) return;
-  itemSel.innerHTML = "";
-  if (!cid) {
-    if (hint) hint.textContent = "";
-    return;
-  }
+async function modelAction(btnId, path, failMsg, okMsg, confirmMsg) {
+  const modelId = $("st-model").value;
+  if (!modelId) return;
+  if (confirmMsg && !(await confirmDialog(confirmMsg(modelId)))) return;
+  const btn = $(btnId);
+  btn.disabled = true;
   try {
-    const resp = await fetch(`/api/connectors/${encodeURIComponent(cid)}/items?limit=50`);
-    const items = (await resp.json()).items || [];
-    itemSel.innerHTML = items
-      .map((i) => `<option value="${escapeHtml(i.id)}">${escapeHtml(i.label)}${i.sublabel ? " · " + escapeHtml(i.sublabel) : ""}</option>`)
-      .join("");
-    if (hint) {
-      hint.textContent = items.length
-        ? `${items.length} available · select multiple (⌘/Ctrl-click); none selected = latest 10`
-        : "no items yet";
-    }
+    const data = await api("POST", path, { model: modelId });
+    toast(data.success ? (data.message || okMsg) : (data.error || failMsg), data.success ? "success" : "error");
   } catch (e) {
-    if (hint) hint.textContent = "could not load items";
+    toast(failMsg, "error");
   }
+  btn.disabled = false;
+  await loadModels();
 }
 
-// Multi-select → {ids:[...]}; nothing selected → {} (connector uses its default of 10).
-function pickerParams(itemSel) {
-  if (!itemSel) return {};
-  const ids = Array.from(itemSel.selectedOptions).map((o) => o.value).filter(Boolean);
-  return ids.length ? { ids } : {};
-}
-
-async function loadChatConnectors() {
-  const sel = document.getElementById("chat-connector");
-  if (!sel) return;
-  const conns = await fetchConnectorList();
-  fillConnectorSelect(sel, conns, true);
-  chatConnectorsLoaded = true;
-  onChatConnectorChange(sel.value);
-}
-
-async function onChatConnectorChange(cid) {
-  const wrap = document.getElementById("chat-item-wrap");
-  if (wrap) wrap.style.display = cid ? "flex" : "none";
-  await fillItemsSelect(
-    cid, document.getElementById("chat-item"), document.getElementById("chat-connector-hint"));
-}
-
-function appendChatMessage(role, text, cls) {
-  const box = document.getElementById("chat-messages");
-  if (!box) return null;
-  const empty = box.querySelector(".empty-state");
-  if (empty) empty.remove();
-  const el = document.createElement("div");
-  el.className = `chat-msg ${role}${cls ? " " + cls : ""}`;
-  el.textContent = text;
-  box.appendChild(el);
-  box.scrollTop = box.scrollHeight;
-  return el;
-}
-
-async function sendChat() {
-  const input = document.getElementById("chat-input");
-  const question = (input.value || "").trim();
-  if (!question) return;
-  const connector = document.getElementById("chat-connector").value;
-  const params = pickerParams(document.getElementById("chat-item"));
-
-  input.value = "";
-  appendChatMessage("user", question);
-  const pending = appendChatMessage("assistant", "Thinking…", "pending");
-
+async function setMeetingModel(model) {
   try {
-    const resp = await fetch("/api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ connector, params, question, history: chatHistory }),
-    });
-    const data = await resp.json();
-    if (!data.ollama_available) {
-      pending.className = "chat-msg assistant error";
-      pending.textContent = "Ollama is not available. Start it and set a model in Settings.";
-      return;
-    }
-    if (data.error || !data.session_id) {
-      pending.className = "chat-msg assistant error";
-      pending.textContent = data.error || "Could not start chat.";
-      return;
-    }
-    if (data.context_title) {
-      const ctx = document.createElement("div");
-      ctx.className = "chat-msg-context";
-      ctx.textContent = "context: " + data.context_title;
-      pending.parentNode.insertBefore(ctx, pending);
-    }
-    chatHistory.push({ role: "user", content: question });
-    pollChat(data.session_id, pending, question);
+    const data = await api("POST", "/api/meetings/model", { model });
+    if (data.success) toast(`Model set to ${data.model}`, "success");
+    else toast(data.error || "Failed to set model", "error");
   } catch (e) {
-    pending.className = "chat-msg assistant error";
-    pending.textContent = "Request failed.";
+    toast("Error setting model", "error");
   }
+  loadModels();
 }
 
-function pollChat(sessionId, bubbleEl, question) {
-  const check = async () => {
+async function setMeetingEngine(engine) {
+  try {
+    const data = await api("POST", "/api/meetings/engine", { engine });
+    toast(data.success ? `Engine set to ${data.engine}` : (data.error || "Failed to set engine"), data.success ? "success" : "error");
+  } catch (e) {
+    toast("Error setting engine", "error");
+  }
+  loadMeetingStatus();
+}
+
+async function setMeetingDebug(enabled) {
+  try {
+    const data = await api("POST", "/api/meetings/debug", { enabled });
+    if (data.success) toast(enabled ? "Diagnostic mode on. Captured audio and raw model output will be saved per meeting." : "Diagnostic mode off", "success");
+    else toast(data.error || "Failed to set diagnostic mode", "error");
+  } catch (e) {
+    toast("Error setting diagnostic mode", "error");
+  }
+  loadMeetingStatus();
+}
+
+async function probeSystemAudio() {
+  const out = $("st-probe-result");
+  const permBtn = $("st-probe-perm");
+  await withLoading("st-probe", async () => {
+    out.innerHTML = '<span class="spinner"></span> Sampling system audio (about 3 s)…';
     try {
-      const resp = await fetch(`/api/summary/status/${sessionId}`);
-      if (!resp.ok) {
-        if (resp.status === 404) {
-          clearInterval(timer);
-          bubbleEl.className = "chat-msg assistant error";
-          bubbleEl.textContent = "Session expired.";
-        }
-        return;
+      const d = await api("POST", "/api/meetings/probe", { seconds: 3 });
+      if (d.error) { out.innerHTML = `<div class="bad-text">${esc(d.error)}</div>`; return; }
+      if (d.silent || d.peak === 0) {
+        out.innerHTML = '<div class="bad-text">Silent: the far end will not be transcribed.</div>' +
+          '<div class="muted">Grant the system-audio permission, then quit and reopen your terminal and restart the daemon.</div>';
+        show(permBtn, true);
+      } else {
+        out.innerHTML = `<div class="ok-text">Capturing system audio (peak ${esc(d.peak)}).</div>`;
+        show(permBtn, false);
       }
-      const data = await resp.json();
-      if (data.status === "completed") {
-        clearInterval(timer);
-        const answer = data.result || "(no answer)";
-        bubbleEl.className = "chat-msg assistant";
-        bubbleEl.textContent = answer;
-        chatHistory.push({ role: "assistant", content: answer });
-      } else if (data.status === "error") {
-        clearInterval(timer);
-        bubbleEl.className = "chat-msg assistant error";
-        bubbleEl.textContent = data.error || "AI failed to answer.";
-      }
-    } catch (e) {}
-  };
-  const timer = setInterval(check, POLL_INTERVAL);
-  check();
-}
-
-function clearChat() {
-  chatHistory = [];
-  const box = document.getElementById("chat-messages");
-  if (box) {
-    box.innerHTML =
-      '<div class="empty-state"><div class="empty-icon">💬</div><p>Pick a context connector (or none), then ask a question.</p></div>';
-  }
-}
-
-// --- AI Summaries: connector-based summarize ---
-
-let summarizeConnectorsLoaded = false;
-
-async function loadSummarizeConnectors() {
-  const sel = document.getElementById("summarize-connector");
-  if (!sel || summarizeConnectorsLoaded) return;
-  const conns = await fetchConnectorList();
-  fillConnectorSelect(sel, conns, false); // no "None" — a summary needs a source
-  summarizeConnectorsLoaded = true;
-  onSummarizeConnectorChange(sel.value);
-}
-
-async function onSummarizeConnectorChange(cid) {
-  await fillItemsSelect(
-    cid, document.getElementById("summarize-items"), document.getElementById("summarize-hint"));
-}
-
-async function runSummarize() {
-  const cid = document.getElementById("summarize-connector").value;
-  if (!cid) { showNotification("Pick a context connector", "error"); return; }
-  const params = pickerParams(document.getElementById("summarize-items"));
-  const resultDiv = document.getElementById("summarize-result");
-  if (resultDiv) {
-    resultDiv.style.display = "block";
-    resultDiv.className = "summary-result";
-    resultDiv.innerHTML = '<span class="spinner"></span> Summarizing…';
-  }
-  try {
-    const resp = await fetch("/api/summarize", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ connector: cid, params }),
-    });
-    const data = await resp.json();
-    if (!data.ollama_available) { showAiError(resultDiv, "Ollama is not available."); return; }
-    if (data.error || !data.session_id) {
-      showAiError(resultDiv, data.error || "Could not start summary.");
-      return;
+      if (d.note) out.innerHTML += `<div class="muted">${esc(d.note)}</div>`;
+    } catch (e) {
+      out.innerHTML = '<div class="bad-text">Probe failed.</div>';
     }
-    pollStatus(data.session_id, "summarize-result", "summarize", {
-      context_title: data.context_title,
-      startTime: Date.now(),
-    });
+  });
+}
+
+async function openPermissionSettings() {
+  try {
+    const d = await api("POST", "/api/meetings/open-permission-settings");
+    if (d.success) toast("Opened Screen Recording settings. Enable your terminal or daemon app, then restart it.", "success");
+    else toast(d.error || "Could not open settings", "error");
   } catch (e) {
-    showAiError(resultDiv, "Request failed.");
+    toast("Could not open settings", "error");
   }
 }
 
-// --- Utilities ---
-
-function showNotification(message, type = "info") {
-  removeToast();
-  const toast = document.createElement("div");
-  toast.className = `toast toast-${type}`;
-  toast.textContent = message;
-  document.body.appendChild(toast);
-  setTimeout(() => { if (toast.parentNode) toast.remove(); }, 4000);
+async function loadDbInfo() {
+  const box = $("st-db-info");
+  try {
+    const d = await api("GET", "/api/db/info");
+    if (d.error) throw new Error(d.error);
+    box.innerHTML = `<dl class="kv">
+      <dt>Location</dt><dd>${esc(d.path)}</dd>
+      <dt>Size</dt><dd>${d.size_kb.toFixed(1)} KB (${d.size_mb.toFixed(2)} MB)</dd>
+      <dt>Status</dt><dd class="${d.exists ? "ok-text" : "bad-text"}">${d.exists ? "Available" : "Not found"}</dd></dl>`;
+  } catch (e) {
+    box.innerHTML = '<p class="muted">Error loading database info</p>';
+  }
 }
 
-function removeToast() {
-  const t = document.querySelector(".toast");
-  if (t) t.remove();
+// ---------- wiring ----------
+
+const ACTIONS = {
+  "entry-view": (el) => viewEntryById(parseInt(el.dataset.id, 10)),
+  "entry-copy": (el) => { const e = entryCache.get(parseInt(el.dataset.id, 10)); if (e) copyText(e.content || e.preview || ""); },
+  "entry-explain": (el) => {
+    const id = parseInt(el.dataset.id, 10);
+    const e = entryCache.get(id);
+    if (!e) return;
+    openViewer(`Explain entry #${id}`, "text", { entryId: id, copy: true });
+    viewerText = e.content || e.preview || "";
+    $("dlg-text").textContent = viewerText;
+    explainText(viewerText);
+  },
+  "entry-pin": (el) => togglePin(parseInt(el.dataset.id, 10)),
+  "entry-delete": (el) => deleteEntry(parseInt(el.dataset.id, 10), false),
+  "command-copy": (el) => { const c = commandCache.get(parseInt(el.dataset.id, 10)); if (c) copyText(c.command); },
+  "command-pin": (el) => togglePinCommand(parseInt(el.dataset.id, 10)),
+  "command-delete": (el) => deleteCommandById(parseInt(el.dataset.id, 10)),
+  "tr-view": (el) => viewTranscript(el.dataset.name),
+  "tr-debug": (el) => viewDebugBundle(el.dataset.name),
+  "tr-rename": (el) => renameTranscript(el.dataset.name),
+  "tr-delete": (el) => deleteTranscript(el.dataset.name),
+};
+
+function on(id, evt, fn) { $(id).addEventListener(evt, fn); }
+function onEnter(id, fn) { on(id, "keydown", (e) => { if (e.key === "Enter") fn(); }); }
+
+function setupEventListeners() {
+  document.addEventListener("click", (e) => {
+    const el = e.target.closest("[data-act]");
+    if (el && ACTIONS[el.dataset.act]) ACTIONS[el.dataset.act](el);
+  });
+
+  // Overview
+  on("ov-daemon-start", "click", startDaemon);
+  on("ov-daemon-stop", "click", stopDaemon);
+  on("ov-daemon-refresh", "click", updateDaemonStatus);
+  on("ov-analyze", "click", () => withLoading("ov-analyze", () => analyzeEntries(20, "ov-analysis-result")));
+  on("ov-daily", "click", () => withLoading("ov-daily", () => getDailySummary(today(), "ov-daily-result")));
+  on("ov-weekly", "click", () => withLoading("ov-weekly", () => getWeeklySummary(today(), 7, "ov-weekly-result")));
+
+  // Clipboard
+  on("cb-load", "click", loadEntries);
+  on("cb-search-btn", "click", searchEntries);
+  onEnter("cb-search", searchEntries);
+  onEnter("cb-limit", loadEntries);
+  ["cb-type", "cb-pinned", "cb-sort"].forEach((id) => on(id, "change", loadEntries));
+  [["cb-del-text", "text"], ["cb-del-image", "image"], ["st-del-text", "text"], ["st-del-image", "image"]]
+    .forEach(([id, t]) => on(id, "click", () => deleteByType(t)));
+  on("cb-del-all", "click", deleteAll);
+  on("st-del-all", "click", deleteAll);
+
+  // Commands
+  on("cmd-load", "click", loadCommands);
+  on("cmd-search-btn", "click", searchCommands);
+  onEnter("cmd-search", searchCommands);
+  onEnter("cmd-limit", loadCommands);
+  ["cmd-sort", "cmd-pinned"].forEach((id) => on(id, "change", loadCommands));
+  on("cmd-del-all", "click", deleteAllCommands);
+
+  // Meetings
+  on("mt-refresh", "click", loadMeetingsTab);
+  on("mt-transcripts-refresh", "click", loadTranscripts);
+  on("mt-daemon-start", "click", () => meetingDaemon(startDaemon));
+  on("mt-daemon-stop", "click", () => meetingDaemon(stopDaemon));
+  on("mt-rec-start", "click", startRecording);
+  on("mt-rec-stop", "click", stopRecording);
+
+  // Summaries
+  on("sm-daily-btn", "click", () => withLoading("sm-daily-btn", async () => {
+    const date = $("sm-daily-date").value;
+    if (date) await getDailySummary(date, "sm-daily-result");
+  }));
+  on("sm-weekly-btn", "click", () => withLoading("sm-weekly-btn", async () => {
+    const date = $("sm-weekly-date").value;
+    if (date) await getWeeklySummary(date, $("sm-weekly-days").value, "sm-weekly-result");
+  }));
+  on("sm-analyze-btn", "click", () => withLoading("sm-analyze-btn", () => analyzeEntries($("sm-analyze-limit").value, "sm-analyze-result")));
+  on("sm-connector", "change", (e) => onSummarizeConnectorChange(e.target.value));
+  on("sm-summarize-btn", "click", () => withLoading("sm-summarize-btn", runSummarize));
+  on("sm-explain-btn", "click", () => withLoading("sm-explain-btn", async () => {
+    const text = $("sm-explain-input").value.trim();
+    if (!text) { toast("Paste some text to explain", "error"); return; }
+    showGenerating("sm-explain-result", "Asking the model…");
+    await startExplain(text, "sm-explain-result");
+  }));
+
+  // Chat
+  on("ch-connector", "change", (e) => onChatConnectorChange(e.target.value));
+  on("ch-send", "click", sendChat);
+  on("ch-clear", "click", clearChat);
+  on("ch-input", "keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); } });
+
+  // Settings
+  on("st-ollama-save", "click", saveOllamaSettings);
+  on("st-ollama-refresh", "click", () => refreshModelsDropdown($("st-ollama-model").value));
+  on("st-ollama-diag", "click", runOllamaDiagnostics);
+  on("st-engine", "change", (e) => setMeetingEngine(e.target.value));
+  on("st-debug", "change", (e) => setMeetingDebug(e.target.checked));
+  on("st-model", "change", (e) => setMeetingModel(e.target.value));
+  on("st-model-dl", "click", () => modelAction("st-model-dl", "/api/meetings/models/download", "Download failed", "Model downloaded"));
+  on("st-model-del", "click", () => modelAction("st-model-del", "/api/meetings/models/delete", "Delete failed", "Model deleted",
+    (id) => `Delete cached model "${id}"? You can download it again later.`));
+  on("st-probe", "click", probeSystemAudio);
+  on("st-probe-perm", "click", openPermissionSettings);
+
+  // Viewer dialog
+  on("dlg-close", "click", closeViewer);
+  on("dlg-viewer", "click", (e) => { if (e.target === $("dlg-viewer")) closeViewer(); }); // backdrop click
+  on("dlg-viewer", "close", () => { currentEntryId = null; });
+  on("dlg-copy", "click", () => copyText(viewerText));
+  on("dlg-explain", "click", () => explainText(viewerText));
+  on("dlg-delete", "click", () => { if (currentEntryId) deleteEntry(currentEntryId, true); });
 }
 
-function escapeHtml(text) {
-  if (text == null) return "";
-  const div = document.createElement("div");
-  div.textContent = text;
-  return div.innerHTML;
-}
+document.addEventListener("DOMContentLoaded", () => {
+  initTheme();
+  setupEventListeners();
+  $("sm-daily-date").value = today();
+  $("sm-weekly-date").value = today();
+  window.addEventListener("hashchange", () => showRoute(routeFromHash(), true));
+  showRoute(routeFromHash(), false);
+  resumeActivePolls();
 
-// Periodic refresh
-setInterval(() => {
-  updateStats();
-  checkOllamaStatus();
-  loadDbInfo();
-  loadRecentEntries();
-  loadServices();
-  const meetingsTab = document.getElementById("meetings");
-  if (meetingsTab && meetingsTab.classList.contains("active")) loadMeetingStatus();
-}, 30000);
+  // Periodic refresh of whatever is on screen (paused while the tab is hidden).
+  setInterval(() => {
+    if (document.hidden) return;
+    if (currentRoute === "overview") { updateStats(); loadRecentEntries(); loadServices(); }
+    if (currentRoute === "settings") loadDbInfo();
+    if (currentRoute === "meetings") loadMeetingStatus();
+    checkOllamaStatus();
+  }, 30000);
+});

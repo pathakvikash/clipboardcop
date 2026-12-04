@@ -3,512 +3,388 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>ClipboardCop</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+    <script src="{{ url_for('static', filename='script.js') }}" defer></script>
   </head>
   <body>
+    <!-- Icon sprite: inline, no external requests (works offline). -->
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+      <defs>
+        <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></symbol>
+        <symbol id="i-clipboard" viewBox="0 0 24 24"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4h6v3H9z"/></symbol>
+        <symbol id="i-terminal" viewBox="0 0 24 24"><path d="M4 6l6 6-6 6"/><path d="M12 19h8"/></symbol>
+        <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></symbol>
+        <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></symbol>
+        <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></symbol>
+        <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+        <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></symbol>
+        <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
+        <symbol id="i-record" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6" fill="currentColor"/></symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 10-2.3 6.1"/><path d="M20 4v7h-7"/></symbol>
+        <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+        <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v8"/></symbol>
+        <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 012-2h9"/></symbol>
+        <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+        <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></symbol>
+        <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/></symbol>
+        <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 019.5 4 8 8 0 1020 14.5z"/></symbol>
+        <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></symbol>
+        <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+        <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></symbol>
+        <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 00-4 10.5V15h8v-1.5A6 6 0 0012 3z"/></symbol>
+        <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-3-7z"/></symbol>
+        <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 8a5 5 0 010 8"/></symbol>
+        <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+        <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/></symbol>
+        <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v6H4V6h6"/></symbol>
+      </defs>
+    </svg>
+
+    <a class="skip-link" href="#app-main">Skip to content</a>
+
     <div class="app">
-      <!-- Sidebar -->
       <aside class="sidebar">
-        <div class="logo">
-          <span class="logo-icon">📋</span>
-          <span class="logo-text">ClipboardCop</span>
+        <div class="brand">
+          <svg class="ic ic-lg" aria-hidden="true"><use href="#i-clipboard" /></svg>
+          <span class="lbl">ClipboardCop</span>
         </div>
-        <nav class="nav">
-          <button class="nav-item active" data-tab="dashboard">
-            <span class="nav-icon">📊</span>
-            <span>Dashboard</span>
-          </button>
-          <button class="nav-item" data-tab="entries">
-            <span class="nav-icon">📄</span>
-            <span>Entries</span>
-          </button>
-          <button class="nav-item" data-tab="commands">
-            <span class="nav-icon">⌨️</span>
-            <span>Commands</span>
-          </button>
-          <button class="nav-item" data-tab="meetings">
-            <span class="nav-icon">🎙️</span>
-            <span>Meetings</span>
-          </button>
-          <button class="nav-item" data-tab="summaries">
-            <span class="nav-icon">🤖</span>
-            <span>AI Summaries</span>
-          </button>
-          <button class="nav-item" data-tab="chat">
-            <span class="nav-icon">💬</span>
-            <span>Chat</span>
-          </button>
-          <button class="nav-item" data-tab="settings">
-            <span class="nav-icon">⚙️</span>
-            <span>Settings</span>
-          </button>
+        <nav class="nav" aria-label="Main">
+          <a class="nav-link" href="#overview" data-route="overview" title="Overview"><svg class="ic" aria-hidden="true"><use href="#i-home" /></svg><span class="lbl">Overview</span></a>
+          <a class="nav-link" href="#clipboard" data-route="clipboard" title="Clipboard"><svg class="ic" aria-hidden="true"><use href="#i-clipboard" /></svg><span class="lbl">Clipboard</span></a>
+          <a class="nav-link" href="#commands" data-route="commands" title="Commands"><svg class="ic" aria-hidden="true"><use href="#i-terminal" /></svg><span class="lbl">Commands</span></a>
+          <a class="nav-link" href="#meetings" data-route="meetings" title="Meetings"><svg class="ic" aria-hidden="true"><use href="#i-mic" /></svg><span class="lbl">Meetings</span></a>
+          <a class="nav-link" href="#summaries" data-route="summaries" title="Summaries"><svg class="ic" aria-hidden="true"><use href="#i-sparkles" /></svg><span class="lbl">Summaries</span></a>
+          <a class="nav-link" href="#chat" data-route="chat" title="Chat"><svg class="ic" aria-hidden="true"><use href="#i-chat" /></svg><span class="lbl">Chat</span></a>
+          <a class="nav-link" href="#settings" data-route="settings" title="Settings"><svg class="ic" aria-hidden="true"><use href="#i-settings" /></svg><span class="lbl">Settings</span></a>
         </nav>
+        <div class="sidebar-foot">
+          <button type="button" id="app-theme-toggle" class="icon-btn" aria-label="Switch to dark theme" title="Switch to dark theme">
+            <svg class="ic" aria-hidden="true"><use href="#i-moon" /></svg>
+          </button>
+        </div>
       </aside>
 
-      <!-- Main Content -->
-      <main class="main">
+      <main class="main" id="app-main" tabindex="-1">
+        <!-- ======================= OVERVIEW ======================= -->
+        <section class="view" id="view-overview" hidden>
+          <header class="view-head">
+            <div><h1 tabindex="-1">Overview</h1><p class="sub">Daemon, services and clipboard activity</p></div>
+            <span class="pill" id="ov-ollama">Checking…</span>
+          </header>
 
-        <!-- ======================= DASHBOARD ======================= -->
-        <section id="dashboard" class="tab-content active">
-          <div class="section-header">
-            <div>
-              <h2>Dashboard</h2>
-              <div class="section-subtitle">Clipboard activity overview</div>
-            </div>
-          </div>
-
-          <div class="section">
-            <div class="section-header">
-              <h3 style="font-size:1em;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.04em;">Daemon Status</h3>
-              <div class="controls-row">
-                <button id="start-daemon" class="btn btn-success">▶ Start</button>
-                <button id="stop-daemon" class="btn btn-danger">■ Stop</button>
-                <button id="refresh-status" class="btn btn-ghost">↻ Refresh</button>
+          <div class="card">
+            <div class="card-head">
+              <h2>Daemon</h2>
+              <div class="actions">
+                <button type="button" id="ov-daemon-start" class="icon-btn" aria-label="Start daemon" title="Start daemon"><svg class="ic" aria-hidden="true"><use href="#i-play" /></svg></button>
+                <button type="button" id="ov-daemon-stop" class="icon-btn danger" aria-label="Stop daemon" title="Stop daemon"><svg class="ic" aria-hidden="true"><use href="#i-stop" /></svg></button>
+                <button type="button" id="ov-daemon-refresh" class="icon-btn" aria-label="Refresh status" title="Refresh status"><svg class="ic" aria-hidden="true"><use href="#i-refresh" /></svg></button>
               </div>
             </div>
-            <div class="status-box" id="daemon-status">
-              <span class="spinner"></span> Checking...
-            </div>
+            <div class="status-box" id="ov-daemon-status" role="status"><span class="spinner"></span> Checking…</div>
+            <h3 class="mini">Services</h3>
+            <div id="ov-services" class="svc-list"><span class="spinner"></span> Loading…</div>
           </div>
 
-          <div class="section">
-            <div class="section-header">
-              <h3 style="font-size:1em;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.04em;">Services</h3>
-              <div class="section-subtitle" style="margin:0;">Subsystems running inside the daemon</div>
-            </div>
-            <div id="services-list" class="card" style="padding:12px;">
-              <div style="text-align:center;color:var(--text-muted);padding:8px;"><span class="spinner"></span> Loading...</div>
-            </div>
+          <div class="stats-grid">
+            <div class="stat"><div class="stat-value" id="ov-stat-total">0</div><div class="stat-label">Total entries</div></div>
+            <div class="stat"><div class="stat-value" id="ov-stat-text">0</div><div class="stat-label">Text entries</div></div>
+            <div class="stat"><div class="stat-value" id="ov-stat-image">0</div><div class="stat-label">Image entries</div></div>
+            <div class="stat"><div class="stat-value" id="ov-stat-size">0 MB</div><div class="stat-label">Total size</div></div>
           </div>
 
-          <div class="section">
-            <div class="section-header">
-              <h3 style="font-size:1em;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.04em;">Statistics</h3>
+          <div class="card">
+            <div class="card-head">
+              <h2>Quick AI actions</h2>
+              <a class="link" href="#summaries">More in Summaries</a>
             </div>
-            <div class="stats-grid">
-              <div class="stat-card">
-                <div class="stat-value" id="stat-total">0</div>
-                <div class="stat-label">Total Entries</div>
-              </div>
-              <div class="stat-card">
-                <div class="stat-value" id="stat-text">0</div>
-                <div class="stat-label">Text Entries</div>
-              </div>
-              <div class="stat-card">
-                <div class="stat-value" id="stat-image">0</div>
-                <div class="stat-label">Image Entries</div>
-              </div>
-              <div class="stat-card">
-                <div class="stat-value" id="stat-size">0 MB</div>
-                <div class="stat-label">Total Size</div>
-              </div>
+            <div class="row">
+              <button type="button" id="ov-analyze" class="btn primary"><svg class="ic" aria-hidden="true"><use href="#i-sparkles" /></svg>Analyze last entries</button>
+              <button type="button" id="ov-daily" class="btn primary">Today's summary</button>
+              <button type="button" id="ov-weekly" class="btn primary">Weekly summary</button>
             </div>
+            <div id="ov-daily-result" class="result" hidden></div>
+            <div id="ov-weekly-result" class="result" hidden></div>
+            <div id="ov-analysis-result" class="result" hidden></div>
           </div>
 
-          <div class="section">
-            <div class="section-header">
-              <h3 style="font-size:1em;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.04em;">Quick AI Actions</h3>
+          <div class="card">
+            <div class="card-head">
+              <h2>Recent entries</h2>
+              <a class="link" href="#clipboard">View all</a>
             </div>
-            <div class="quick-actions">
-              <button id="analyze-btn" class="btn btn-primary" data-loading-text="Analyzing...">
-                Analyze Last Entries
-              </button>
-              <button id="daily-summary-btn" class="btn btn-primary" data-loading-text="Loading...">
-                Today's Summary
-              </button>
-              <button id="weekly-summary-btn" class="btn btn-primary" data-loading-text="Loading...">
-                Weekly Summary
-              </button>
-            </div>
-            <div id="dashboard-daily-result" class="summary-result" style="display:none;"></div>
-            <div id="dashboard-weekly-result" class="summary-result" style="display:none;"></div>
-            <div id="dashboard-analysis-result" class="summary-result" style="display:none;"></div>
-          </div>
-
-          <div class="section">
-            <div class="section-header">
-              <h3 style="font-size:1em;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.04em;">Recent Entries</h3>
-              <button class="btn btn-sm btn-ghost" onclick="switchToTab('entries')">View All →</button>
-            </div>
-            <div id="dashboard-recent-entries" class="card" style="padding:12px;">
-              <div style="text-align:center;color:var(--text-muted);padding:16px;"><span class="spinner"></span> Loading...</div>
-            </div>
+            <div id="ov-recent" class="list"><span class="spinner"></span> Loading…</div>
           </div>
         </section>
 
-        <!-- ======================= ENTRIES ======================= -->
-        <section id="entries" class="tab-content">
-          <div class="section-header">
-            <div>
-              <h2>Clipboard Entries</h2>
-              <div class="section-subtitle">Browse and manage clipboard history</div>
+        <!-- ======================= CLIPBOARD ======================= -->
+        <section class="view" id="view-clipboard" hidden>
+          <header class="view-head">
+            <div><h1 tabindex="-1">Clipboard</h1><p class="sub">Browse, search and manage clipboard history</p></div>
+          </header>
+          <div class="card">
+            <div class="toolbar">
+              <select id="cb-type" aria-label="Filter by type">
+                <option value="">All types</option><option value="text">Text only</option><option value="image">Images only</option>
+              </select>
+              <select id="cb-pinned" aria-label="Filter by pinned">
+                <option value="all">All entries</option><option value="pinned">Pinned only</option><option value="unpinned">Unpinned only</option>
+              </select>
+              <select id="cb-sort" aria-label="Sort by">
+                <option value="date">Sort: date</option><option value="size">Sort: size</option><option value="type">Sort: type</option>
+              </select>
+              <input type="number" id="cb-limit" value="50" min="1" max="500" aria-label="Limit" class="narrow" />
+              <button type="button" id="cb-load" class="icon-btn" aria-label="Load entries" title="Load entries"><svg class="ic" aria-hidden="true"><use href="#i-refresh" /></svg></button>
+              <span class="grow"></span>
+              <input type="search" id="cb-search" placeholder="Search entries…" aria-label="Search entries" />
+              <button type="button" id="cb-search-btn" class="icon-btn" aria-label="Search entries" title="Search entries"><svg class="ic" aria-hidden="true"><use href="#i-search" /></svg></button>
             </div>
-          </div>
-
-            <div class="card">
-            <div class="entries-header-bar">
-              <div class="entries-filters">
-                <select id="type-filter">
-                  <option value="">All Types</option>
-                  <option value="text">Text Only</option>
-                  <option value="image">Images Only</option>
-                </select>
-                <select id="pinned-filter">
-                  <option value="all">All Entries</option>
-                  <option value="pinned">Pinned Only</option>
-                  <option value="unpinned">Unpinned Only</option>
-                </select>
-                <select id="sort-filter">
-                  <option value="date">Sort: Date</option>
-                  <option value="size">Sort: Size</option>
-                  <option value="type">Sort: Type</option>
-                </select>
-                <input type="number" id="limit-input" placeholder="Limit" value="50" min="1" max="500" />
-                <button id="load-entries-btn" class="btn btn-primary">Load</button>
-              </div>
-              <div style="display:flex;gap:8px;">
-                <input type="text" id="entry-search-input" placeholder="Search entries..." style="width:200px;" />
-                <button id="entry-search-btn" class="btn btn-secondary">Search</button>
-              </div>
-              <span class="entry-count" id="entry-count" style="font-size:0.85em;color:var(--text-secondary);"></span>
-            </div>
-
-            <div id="entries-list" class="entries-list">
-              <div class="empty-state">
-                <div class="empty-icon">📄</div>
-                <p>Loading entries...</p>
-              </div>
-            </div>
-
-            <div class="batch-actions">
-              <button id="delete-text-btn" class="btn btn-sm btn-warning">Delete All Text</button>
-              <button id="delete-image-btn" class="btn btn-sm btn-warning">Delete All Images</button>
-              <button id="delete-all-btn" class="btn btn-sm btn-danger">Delete All Entries</button>
+            <div class="count" id="cb-count" role="status"></div>
+            <div id="cb-list" class="list"><span class="spinner"></span> Loading…</div>
+            <div class="batch">
+              <button type="button" id="cb-del-text" class="btn warn"><svg class="ic" aria-hidden="true"><use href="#i-trash" /></svg>Delete all text</button>
+              <button type="button" id="cb-del-image" class="btn warn"><svg class="ic" aria-hidden="true"><use href="#i-trash" /></svg>Delete all images</button>
+              <button type="button" id="cb-del-all" class="btn danger"><svg class="ic" aria-hidden="true"><use href="#i-trash" /></svg>Delete all entries</button>
             </div>
           </div>
         </section>
 
         <!-- ======================= COMMANDS ======================= -->
-        <section id="commands" class="tab-content">
-          <div class="section-header">
-            <div>
-              <h2>Shell Commands</h2>
-              <div class="section-subtitle">Captured terminal commands (merged by content)</div>
-            </div>
-            <div style="display:flex;gap:8px;align-items:center;">
-              <span id="commands-status-badge" class="badge badge-info">Check hook...</span>
-            </div>
-          </div>
-
+        <section class="view" id="view-commands" hidden>
+          <header class="view-head">
+            <div><h1 tabindex="-1">Commands</h1><p class="sub">Captured shell commands, merged by content</p></div>
+            <span class="pill" id="cmd-status">Checking…</span>
+          </header>
           <div class="card">
-            <div class="entries-header-bar">
-              <div class="entries-filters">
-                <select id="cmd-pinned-filter">
-                  <option value="all">All Commands</option>
-                  <option value="pinned">Pinned Only</option>
-                  <option value="unpinned">Unpinned Only</option>
-                </select>
-                <select id="cmd-sort">
-                  <option value="last_run">Sort by Last Run</option>
-                  <option value="frequency">Sort by Frequency</option>
-                  <option value="command">Sort by Name</option>
-                </select>
-                <input type="number" id="cmd-limit" placeholder="Limit" value="50" min="1" max="500" />
-                <button id="load-commands-btn" class="btn btn-primary">Load</button>
-              </div>
-              <div style="display:flex;gap:8px;">
-                <input type="text" id="cmd-search-input" placeholder="Search commands..." style="width:200px;" />
-                <button id="cmd-search-btn" class="btn btn-secondary">Search</button>
-              </div>
+            <div class="toolbar">
+              <select id="cmd-pinned" aria-label="Filter by pinned">
+                <option value="all">All commands</option><option value="pinned">Pinned only</option><option value="unpinned">Unpinned only</option>
+              </select>
+              <select id="cmd-sort" aria-label="Sort by">
+                <option value="last_run">Sort: last run</option><option value="frequency">Sort: frequency</option><option value="command">Sort: name</option>
+              </select>
+              <input type="number" id="cmd-limit" value="50" min="1" max="500" aria-label="Limit" class="narrow" />
+              <button type="button" id="cmd-load" class="icon-btn" aria-label="Load commands" title="Load commands"><svg class="ic" aria-hidden="true"><use href="#i-refresh" /></svg></button>
+              <span class="grow"></span>
+              <input type="search" id="cmd-search" placeholder="Search commands…" aria-label="Search commands" />
+              <button type="button" id="cmd-search-btn" class="icon-btn" aria-label="Search commands" title="Search commands"><svg class="ic" aria-hidden="true"><use href="#i-search" /></svg></button>
             </div>
-
-            <div id="commands-list" class="entries-list">
-              <div class="empty-state">
-                <div class="empty-icon">⌨️</div>
-                <p>Install the shell hook to start capturing: <code>clipboardcop shell install</code></p>
-              </div>
-            </div>
-
-            <div class="batch-actions">
-              <button id="delete-all-commands-btn" class="btn btn-sm btn-danger">Delete All Commands</button>
-            </div>
-          </div>
-        </section>
-
-        <!-- ======================= AI SUMMARIES ======================= -->
-        <section id="summaries" class="tab-content">
-          <div class="section-header">
-            <div>
-              <h2>AI Summaries</h2>
-              <div class="section-subtitle">LLM-powered clipboard analysis</div>
-            </div>
-            <div class="ollama-badge" id="ollama-status">Checking...</div>
-          </div>
-
-          <div class="stats-grid">
-            <div class="card">
-              <div class="card-header">
-                <h3>Daily Summary</h3>
-              </div>
-              <div class="controls-row" style="margin-bottom:12px;">
-                <input type="date" id="daily-date" name="daily-date" />
-                <button id="get-daily-btn" class="btn btn-primary" data-loading-text="Loading...">
-                  Get Summary
-                </button>
-              </div>
-              <div id="daily-result" class="summary-result" style="min-height:40px;"></div>
-            </div>
-
-            <div class="card">
-              <div class="card-header">
-                <h3>Weekly Summary</h3>
-              </div>
-              <div class="controls-row" style="margin-bottom:12px;">
-                <input type="date" id="weekly-date" name="weekly-date" />
-                <label style="display:flex;align-items:center;gap:6px;font-size:0.88em;color:var(--text-secondary);">
-                  Days:
-                  <input type="number" id="weekly-days" value="7" min="1" max="365" style="width:60px;" />
-                </label>
-                <button id="get-weekly-btn" class="btn btn-primary" data-loading-text="Loading...">
-                  Get Summary
-                </button>
-              </div>
-              <div id="weekly-result" class="summary-result" style="min-height:40px;"></div>
-            </div>
-
-            <div class="card">
-              <div class="card-header">
-                <h3>Custom Analysis</h3>
-              </div>
-              <div class="controls-row" style="margin-bottom:12px;">
-                <label style="display:flex;align-items:center;gap:6px;font-size:0.88em;color:var(--text-secondary);">
-                  Analyze last
-                  <input type="number" id="analyze-limit" value="20" min="1" max="100" style="width:60px;" />
-                  entries
-                </label>
-                <button id="analyze-custom-btn" class="btn btn-primary" data-loading-text="Analyzing...">
-                  Analyze
-                </button>
-              </div>
-              <div id="analysis-result" class="summary-result" style="min-height:40px;"></div>
-            </div>
-          </div>
-
-          <div class="section">
-            <div class="card">
-              <div class="card-header">
-                <h3>Summarize any context</h3>
-                <div class="section-subtitle" style="margin:0;">Plug in a connector — clipboard, commands, or meetings</div>
-              </div>
-              <div class="controls-row" style="flex-wrap:wrap;align-items:flex-start;gap:12px;margin:12px 0;">
-                <label style="display:flex;align-items:center;gap:6px;font-size:0.88em;color:var(--text-secondary);">
-                  Context:
-                  <select id="summarize-connector"></select>
-                </label>
-                <label style="display:flex;align-items:flex-start;gap:6px;font-size:0.88em;color:var(--text-secondary);">
-                  Items:
-                  <select id="summarize-items" multiple size="5" style="min-width:260px;"></select>
-                </label>
-                <button id="summarize-btn" class="btn btn-primary" data-loading-text="Summarizing...">
-                  Summarize
-                </button>
-              </div>
-              <span id="summarize-hint" class="section-subtitle" style="margin:0;"></span>
-              <div id="summarize-result" class="summary-result" style="min-height:40px;margin-top:12px;"></div>
-            </div>
-          </div>
-        </section>
-
-        <!-- ======================= CHAT ======================= -->
-        <section id="chat" class="tab-content">
-          <div class="section-header">
-            <div>
-              <h2>Chat</h2>
-              <div class="section-subtitle">Ask the LLM about any context — plug in a connector</div>
-            </div>
-            <div class="ollama-badge" id="chat-ollama-status">Checking...</div>
-          </div>
-
-          <div class="section">
-            <div class="controls-row" style="flex-wrap:wrap;align-items:center;gap:12px;">
-              <label style="display:flex;align-items:center;gap:6px;font-size:0.88em;color:var(--text-secondary);">
-                Context:
-                <select id="chat-connector"><option value="">None (just chat)</option></select>
-              </label>
-              <label id="chat-item-wrap" style="display:none;align-items:flex-start;gap:6px;font-size:0.88em;color:var(--text-secondary);">
-                Items:
-                <select id="chat-item" multiple size="5" style="min-width:260px;"></select>
-              </label>
-              <span id="chat-connector-hint" class="section-subtitle" style="margin:0;"></span>
-            </div>
-          </div>
-
-          <div class="section">
-            <div id="chat-messages" class="chat-messages">
-              <div class="empty-state">
-                <div class="empty-icon">💬</div>
-                <p>Pick a context connector (or none), then ask a question.</p>
-              </div>
-            </div>
-            <div class="chat-input-row">
-              <textarea id="chat-input" class="chat-input" rows="2" placeholder="Ask something…"></textarea>
-              <button id="chat-send" class="btn btn-primary">Send</button>
-              <button id="chat-clear" class="btn btn-ghost">Clear</button>
+            <div id="cmd-list" class="list"></div>
+            <div class="batch">
+              <button type="button" id="cmd-del-all" class="btn danger"><svg class="ic" aria-hidden="true"><use href="#i-trash" /></svg>Delete all commands</button>
             </div>
           </div>
         </section>
 
         <!-- ======================= MEETINGS ======================= -->
-        <section id="meetings" class="tab-content">
-          <div class="section-header">
-            <div>
-              <h2>Manual Recording</h2>
-              <div class="section-subtitle">Record and transcribe meetings manually</div>
+        <section class="view" id="view-meetings" hidden>
+          <header class="view-head">
+            <div><h1 tabindex="-1">Meetings</h1><p class="sub">Record manually and manage transcripts. Engine and model are in <a class="link" href="#settings">Settings</a>.</p></div>
+            <div class="actions">
+              <button type="button" id="mt-daemon-start" class="icon-btn" aria-label="Start daemon" title="Start daemon"><svg class="ic" aria-hidden="true"><use href="#i-play" /></svg></button>
+              <button type="button" id="mt-daemon-stop" class="icon-btn danger" aria-label="Stop daemon" title="Stop daemon"><svg class="ic" aria-hidden="true"><use href="#i-stop" /></svg></button>
+              <button type="button" id="mt-refresh" class="icon-btn" aria-label="Refresh" title="Refresh"><svg class="ic" aria-hidden="true"><use href="#i-refresh" /></svg></button>
             </div>
-            <div class="controls-row" style="gap:6px;">
-              <button id="meeting-daemon-start" class="btn btn-sm btn-success">▶ Start daemon</button>
-              <button id="meeting-daemon-stop" class="btn btn-sm btn-danger">■ Stop daemon</button>
-              <button id="meeting-refresh-btn" class="btn btn-sm btn-ghost">↻ Refresh</button>
+          </header>
+          <div class="card">
+            <div class="card-head"><h2>Recording</h2><span class="pill" id="mt-rec-status" role="status">Idle</span></div>
+            <div class="row">
+              <button type="button" id="mt-rec-start" class="btn primary"><svg class="ic" aria-hidden="true"><use href="#i-record" /></svg>Start recording</button>
+              <button type="button" id="mt-rec-stop" class="btn"><svg class="ic" aria-hidden="true"><use href="#i-stop" /></svg>Stop and transcribe</button>
             </div>
-          </div>
-
-          <div class="section">
-            <div class="controls-row" style="flex-wrap:wrap;align-items:center;gap:12px;">
-              <button id="meeting-record-start" class="btn btn-primary">● Start recording</button>
-              <button id="meeting-record-stop" class="btn btn-secondary">■ Stop &amp; transcribe</button>
-              <span id="meeting-recording-status" class="badge badge-info">Idle</span>
-            </div>
-            <div id="meeting-mic-warning" class="summary-result error" style="display:none;margin-top:10px;">
-              <p>⚠️ Microphone access not granted. Go to <strong>System Settings → Privacy &amp; Security → Microphone</strong> and enable access for Terminal, then restart the daemon.</p>
+            <div id="mt-mic-warning" class="result error" hidden>
+              <p>Microphone access not granted. Open System Settings, Privacy &amp; Security, Microphone, enable access for your terminal, then restart the daemon.</p>
             </div>
           </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Transcripts</h2>
+              <button type="button" id="mt-transcripts-refresh" class="icon-btn" aria-label="Refresh transcripts" title="Refresh transcripts"><svg class="ic" aria-hidden="true"><use href="#i-refresh" /></svg></button>
+            </div>
+            <div id="mt-list" class="list"></div>
+          </div>
+        </section>
 
-          <div class="section">
-            <div class="section-header">
-              <h3 style="font-size:1em;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.04em;">Audio Setup</h3>
-            </div>
-            <div class="controls-row" style="flex-wrap:wrap;align-items:center;gap:12px;">
-              <label style="display:flex;align-items:center;gap:6px;font-size:0.88em;color:var(--text-secondary);">
-                Engine:
-                <select id="meeting-engine-select">
-                  <option value="none">none (metadata only)</option>
-                  <option value="whisper">whisper (transcribe)</option>
-                </select>
-              </label>
-              <label style="display:flex;align-items:center;gap:6px;font-size:0.88em;color:var(--text-secondary);">
-                Model:
-                <select id="meeting-model-select"><option>Loading…</option></select>
-              </label>
-              <button id="meeting-model-download-btn" class="btn btn-sm btn-primary" style="display:none;">⬇ Download</button>
-              <button id="meeting-model-delete-btn" class="btn btn-sm btn-danger" style="display:none;">🗑 Delete</button>
-              <span id="meeting-model-hint" class="section-subtitle" style="margin:0;"></span>
-            </div>
-            <div class="controls-row" style="align-items:center;gap:8px;margin-top:10px;">
-              <label style="display:flex;align-items:center;gap:6px;font-size:0.88em;color:var(--text-secondary);cursor:pointer;">
-                <input type="checkbox" id="meeting-debug-toggle">
-                Diagnostic mode (keep captured audio + raw model output)
-              </label>
-              <span id="meeting-debug-hint" class="section-subtitle" style="margin:0;"></span>
-            </div>
-            <div id="meeting-deps" class="card" style="padding:12px;margin-top:12px;">
-              <div style="text-align:center;color:var(--text-muted);padding:8px;"><span class="spinner"></span> Loading...</div>
-            </div>
-            <div class="card" style="padding:12px;margin-top:12px;">
-              <div class="controls-row" style="align-items:center;gap:10px;flex-wrap:wrap;">
-                <strong style="font-size:0.9em;">System audio (other participants)</strong>
-                <button id="meeting-probe-btn" class="btn btn-sm btn-primary" data-loading-text="Testing…">🔊 Test system audio</button>
-                <button id="meeting-open-perm-btn" class="btn btn-sm btn-ghost" style="display:none;">Open Screen Recording settings</button>
+        <!-- ======================= SUMMARIES ======================= -->
+        <section class="view" id="view-summaries" hidden>
+          <header class="view-head">
+            <div><h1 tabindex="-1">Summaries</h1><p class="sub">Summaries and explanations from your local Ollama model</p></div>
+            <span class="pill" id="sm-ollama">Checking…</span>
+          </header>
+          <div class="grid-3">
+            <div class="card">
+              <div class="card-head"><h2>Daily summary</h2></div>
+              <div class="row">
+                <input type="date" id="sm-daily-date" aria-label="Date" />
+                <button type="button" id="sm-daily-btn" class="btn primary">Get summary</button>
               </div>
-              <div class="section-subtitle" style="margin:6px 0 0;">Play some audio first, then test. Silence means macOS hasn't granted the system-audio permission.</div>
-              <div id="meeting-probe-result" style="margin-top:8px;font-size:0.86em;"></div>
+              <div id="sm-daily-result" class="result" hidden></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>Weekly summary</h2></div>
+              <div class="row">
+                <input type="date" id="sm-weekly-date" aria-label="End date" />
+                <label class="inline">Days <input type="number" id="sm-weekly-days" value="7" min="1" max="365" class="narrow" /></label>
+                <button type="button" id="sm-weekly-btn" class="btn primary">Get summary</button>
+              </div>
+              <div id="sm-weekly-result" class="result" hidden></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>Custom analysis</h2></div>
+              <div class="row">
+                <label class="inline">Last <input type="number" id="sm-analyze-limit" value="20" min="1" max="100" class="narrow" /> entries</label>
+                <button type="button" id="sm-analyze-btn" class="btn primary">Analyze</button>
+              </div>
+              <div id="sm-analyze-result" class="result" hidden></div>
             </div>
           </div>
-
-          <div class="section">
-            <div class="section-header">
-              <h3 style="font-size:1em;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:0.04em;">Transcripts</h3>
-              <button id="meeting-transcripts-refresh" class="btn btn-sm btn-ghost">↻ Refresh</button>
+          <div class="card">
+            <div class="card-head"><h2>Summarize a context</h2><span class="sub">Clipboard, commands or meetings</span></div>
+            <div class="row top">
+              <label class="inline">Context <select id="sm-connector"></select></label>
+              <label class="inline top">Items <select id="sm-items" multiple size="5"></select></label>
+              <button type="button" id="sm-summarize-btn" class="btn primary">Summarize</button>
             </div>
-            <div id="transcripts-list" class="entries-list">
-              <div class="empty-state">
-                <div class="empty-icon">🎙️</div>
-                <p>No transcripts yet. Click <strong>Start recording</strong> above to capture a meeting.</p>
-              </div>
+            <p class="sub" id="sm-hint"></p>
+            <div id="sm-summarize-result" class="result" hidden></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Explain</h2><span class="sub">Paste text, or use the explain button on a clipboard entry</span></div>
+            <textarea id="sm-explain-input" rows="4" placeholder="Paste text or code to explain…" aria-label="Text to explain"></textarea>
+            <div class="row"><button type="button" id="sm-explain-btn" class="btn primary"><svg class="ic" aria-hidden="true"><use href="#i-bulb" /></svg>Explain</button></div>
+            <div id="sm-explain-result" class="result" hidden></div>
+          </div>
+        </section>
+
+        <!-- ======================= CHAT ======================= -->
+        <section class="view" id="view-chat" hidden>
+          <header class="view-head">
+            <div><h1 tabindex="-1">Chat</h1><p class="sub">Ask the model about any context, or just chat</p></div>
+            <span class="pill" id="ch-ollama">Checking…</span>
+          </header>
+          <div class="card">
+            <div class="row top">
+              <label class="inline">Context <select id="ch-connector"><option value="">None (just chat)</option></select></label>
+              <label class="inline top" id="ch-item-wrap" hidden>Items <select id="ch-items" multiple size="5"></select></label>
+              <span class="sub" id="ch-hint"></span>
+            </div>
+          </div>
+          <div class="card chat-card">
+            <div id="ch-messages" class="chat-messages" role="log" aria-live="polite">
+              <p class="empty">Pick a context (or none), then ask a question.</p>
+            </div>
+            <div class="chat-input-row">
+              <textarea id="ch-input" rows="2" placeholder="Ask something…  (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
+              <button type="button" id="ch-send" class="icon-btn primary" aria-label="Send" title="Send"><svg class="ic" aria-hidden="true"><use href="#i-send" /></svg></button>
+              <button type="button" id="ch-clear" class="icon-btn" aria-label="Clear conversation" title="Clear conversation"><svg class="ic" aria-hidden="true"><use href="#i-trash" /></svg></button>
             </div>
           </div>
         </section>
 
         <!-- ======================= SETTINGS ======================= -->
-        <section id="settings" class="tab-content">
-          <div class="section-header">
-            <div>
-              <h2>Settings</h2>
-              <div class="section-subtitle">Configure ClipboardCop</div>
+        <section class="view" id="view-settings" hidden>
+          <header class="view-head">
+            <div><h1 tabindex="-1">Settings</h1><p class="sub">Ollama, transcription setup and database</p></div>
+          </header>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head"><h2>Ollama</h2></div>
+              <div class="field"><label for="st-ollama-url">URL</label>
+                <input type="text" id="st-ollama-url" value="http://localhost:11434" placeholder="http://localhost:11434" /></div>
+              <div class="field"><label for="st-ollama-model">Model</label>
+                <div class="row nowrap">
+                  <select id="st-ollama-model"><option value="">Loading models…</option></select>
+                  <button type="button" id="st-ollama-refresh" class="icon-btn" aria-label="Refresh models" title="Refresh models"><svg class="ic" aria-hidden="true"><use href="#i-refresh" /></svg></button>
+                </div></div>
+              <div class="row">
+                <button type="button" id="st-ollama-save" class="btn primary"><svg class="ic" aria-hidden="true"><use href="#i-save" /></svg>Save</button>
+                <button type="button" id="st-ollama-diag" class="btn"><svg class="ic" aria-hidden="true"><use href="#i-activity" /></svg>Run diagnostics</button>
+              </div>
+              <div id="st-ollama-diag-result" class="result" hidden></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h2>Database</h2></div>
+              <div id="st-db-info"><span class="spinner"></span> Loading…</div>
+              <div class="batch">
+                <button type="button" id="st-del-text" class="btn warn"><svg class="ic" aria-hidden="true"><use href="#i-trash" /></svg>Delete all text</button>
+                <button type="button" id="st-del-image" class="btn warn"><svg class="ic" aria-hidden="true"><use href="#i-trash" /></svg>Delete all images</button>
+                <button type="button" id="st-del-all" class="btn danger"><svg class="ic" aria-hidden="true"><use href="#i-trash" /></svg>Delete all entries</button>
+              </div>
             </div>
           </div>
 
-          <div class="settings-grid">
-            <div class="setting-group">
-              <h3>Ollama Configuration</h3>
-              <div class="setting-row">
-                <label>Ollama URL</label>
-                <div class="input-with-btn">
-                  <input type="text" id="ollama-url" value="http://localhost:11434" placeholder="http://localhost:11434" />
-                </div>
-              </div>
-              <div class="setting-row">
-                <label>Model</label>
-                <div class="input-with-btn">
-                  <select id="ollama-model">
-                    <option value="">Loading models...</option>
-                  </select>
-                  <button id="refresh-models" class="btn btn-sm btn-secondary" title="Refresh models">↻</button>
-                </div>
-              </div>
-              <div class="setting-row">
-                <button id="save-ollama-settings" class="btn btn-primary" style="width:100%;justify-content:center;">
-                  Save Settings
-                </button>
-              </div>
+          <div class="card">
+            <div class="card-head"><h2>Meeting transcription setup</h2><span class="sub">Whisper engine, models and audio capture</span></div>
+            <div class="row top">
+              <label class="inline">Engine
+                <select id="st-engine"><option value="none">none (metadata only)</option><option value="whisper">whisper (transcribe)</option></select>
+              </label>
+              <label class="inline">Model <select id="st-model"><option>Loading…</option></select></label>
+              <button type="button" id="st-model-dl" class="icon-btn" aria-label="Download model" title="Download model" hidden><svg class="ic" aria-hidden="true"><use href="#i-download" /></svg></button>
+              <button type="button" id="st-model-del" class="icon-btn danger" aria-label="Delete cached model" title="Delete cached model" hidden><svg class="ic" aria-hidden="true"><use href="#i-trash" /></svg></button>
+              <span class="sub" id="st-model-hint"></span>
             </div>
-
-            <div class="setting-group">
-              <h3>Database</h3>
-              <div id="db-info">
-                <div style="padding:12px;text-align:center;color:var(--text-muted);">
-                  <span class="spinner"></span> Loading...
-                </div>
+            <label class="inline check"><input type="checkbox" id="st-debug" /> Diagnostic mode (keep captured audio and raw model output)</label>
+            <span class="sub" id="st-debug-hint"></span>
+            <div id="st-deps" class="deps"><span class="spinner"></span> Loading…</div>
+            <div class="subcard">
+              <div class="row">
+                <strong>System audio (other participants)</strong>
+                <button type="button" id="st-probe" class="btn"><svg class="ic" aria-hidden="true"><use href="#i-volume" /></svg>Test system audio</button>
+                <button type="button" id="st-probe-perm" class="btn" hidden><svg class="ic" aria-hidden="true"><use href="#i-external" /></svg>Open Screen Recording settings</button>
               </div>
-              <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);display:flex;gap:10px;flex-wrap:wrap;">
-                <button id="settings-delete-text-btn" class="btn btn-sm btn-warning">Delete All Text</button>
-                <button id="settings-delete-image-btn" class="btn btn-sm btn-warning">Delete All Images</button>
-                <button id="settings-delete-all-btn" class="btn btn-sm btn-danger">Delete All Entries</button>
-              </div>
+              <p class="sub">Play some audio first, then test. Silence means macOS has not granted the system-audio permission.</p>
+              <div id="st-probe-result" class="probe"></div>
             </div>
           </div>
         </section>
       </main>
     </div>
 
-    <!-- Entry View Modal -->
-    <div id="entry-modal" class="modal">
-      <div class="modal-content">
-        <div class="modal-header">
-          <h2 id="modal-title">Entry Details</h2>
-          <span class="close">&times;</span>
-        </div>
-        <div id="modal-body" class="modal-body">
-          <pre id="modal-content-text">Loading...</pre>
-          <div id="modal-content-html" style="display:none;"></div>
-        </div>
-        <div class="modal-footer">
-          <button class="btn btn-secondary close">Close</button>
-          <button class="btn btn-danger" id="modal-delete-btn">Delete Entry</button>
-        </div>
-      </div>
-    </div>
+    <div id="app-toasts" class="toasts" role="status" aria-live="polite"></div>
 
-    <script src="{{ url_for('static', filename='script.js') }}"></script>
+    <!-- Viewer: clipboard entries, transcripts, diagnostics, explanations -->
+    <dialog id="dlg-viewer" aria-labelledby="dlg-title" class="dlg wide">
+      <div class="dlg-head">
+        <h2 id="dlg-title">Details</h2>
+        <button type="button" id="dlg-close" class="icon-btn" aria-label="Close" title="Close"><svg class="ic" aria-hidden="true"><use href="#i-x" /></svg></button>
+      </div>
+      <div class="dlg-body">
+        <pre id="dlg-text" class="pre" hidden></pre>
+        <div id="dlg-image" class="dlg-image" hidden></div>
+        <div id="dlg-html" hidden></div>
+        <div id="dlg-result" class="result" hidden></div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" id="dlg-copy" class="btn" hidden><svg class="ic" aria-hidden="true"><use href="#i-copy" /></svg>Copy</button>
+        <button type="button" id="dlg-explain" class="btn" hidden><svg class="ic" aria-hidden="true"><use href="#i-bulb" /></svg>Explain</button>
+        <button type="button" id="dlg-delete" class="btn danger" hidden><svg class="ic" aria-hidden="true"><use href="#i-trash" /></svg>Delete entry</button>
+      </div>
+    </dialog>
+
+    <dialog id="dlg-confirm" aria-labelledby="dlg-confirm-msg" class="dlg">
+      <form method="dialog">
+        <p id="dlg-confirm-msg"></p>
+        <div class="dlg-foot reverse">
+          <button type="submit" value="ok" id="dlg-confirm-ok" class="btn danger">Confirm</button>
+          <button type="submit" value="cancel" id="dlg-confirm-cancel" class="btn" formnovalidate>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="dlg-prompt" aria-labelledby="dlg-prompt-label" class="dlg">
+      <form method="dialog">
+        <label id="dlg-prompt-label" for="dlg-prompt-input"></label>
+        <input type="text" id="dlg-prompt-input" required />
+        <div class="dlg-foot reverse">
+          <button type="submit" value="ok" id="dlg-prompt-ok" class="btn primary">Save</button>
+          <button type="submit" value="cancel" id="dlg-prompt-cancel" class="btn" formnovalidate>Cancel</button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>
