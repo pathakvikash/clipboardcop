@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>ClipboardCop</title>
+    <script>try{var t=localStorage.getItem("clipboardcop-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
     <script src="{{ url_for('static', filename='script.js') }}" defer></script>
   </head>
@@ -369,9 +370,9 @@
     <dialog id="dlg-confirm" aria-labelledby="dlg-confirm-msg" class="dlg">
       <form method="dialog">
         <p id="dlg-confirm-msg"></p>
-        <div class="dlg-foot reverse">
+        <div class="dlg-foot">
+          <button type="button" id="dlg-confirm-cancel" class="btn" data-dlg-cancel>Cancel</button>
           <button type="submit" value="ok" id="dlg-confirm-ok" class="btn danger">Confirm</button>
-          <button type="submit" value="cancel" id="dlg-confirm-cancel" class="btn" formnovalidate>Cancel</button>
         </div>
       </form>
     </dialog>
@@ -380,9 +381,9 @@
       <form method="dialog">
         <label id="dlg-prompt-label" for="dlg-prompt-input"></label>
         <input type="text" id="dlg-prompt-input" required />
-        <div class="dlg-foot reverse">
+        <div class="dlg-foot">
+          <button type="button" id="dlg-prompt-cancel" class="btn" data-dlg-cancel>Cancel</button>
           <button type="submit" value="ok" id="dlg-prompt-ok" class="btn primary">Save</button>
-          <button type="submit" value="cancel" id="dlg-prompt-cancel" class="btn" formnovalidate>Cancel</button>
         </div>
       </form>
     </dialog>

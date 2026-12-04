@@ -2,8 +2,11 @@
 
 Every feature of the web UI, the endpoint it uses, and where it lives now. Routes are hash routes
 (`#overview`, `#clipboard`, `#commands`, `#meetings`, `#summaries`, `#chat`, `#settings`).
-`tests/test_ui_wiring.py` checks that every endpoint below exists in `clipboardcop/web/app.py`
-and every element id used by `script.js` exists in `index.html`.
+`tests/test_ui_wiring.py` statically checks (stdlib only) that every `/api/...` path in `script.js`
+exists in `clipboardcop/web/app.py` with the HTTP method used (`api()` calls and raw `fetch()`
+calls, which are GETs), that every `app.py` route except `/` is referenced by `script.js`, that the
+keys of JSON POST bodies built as object literals match the keys the handler reads, and that every
+element id used by `script.js` exists in `index.html`. It does not run the UI or check response shapes.
 
 | Feature | Endpoint | Location |
 |---|---|---|
@@ -54,4 +57,4 @@ and every element id used by `script.js` exists in `index.html`.
 - Whisper setup moved from Meetings to Settings; Meetings links to it.
 - The old UI mirrored Summaries results onto the dashboard. Overview now has its own quick actions and results; Summaries keeps its own.
 - Browser `confirm()` / `prompt()` / modal markup are replaced by `<dialog>` elements; the same confirmations are kept (including the second confirmation for delete-all).
-- Every API route in `app.py` is referenced by the UI (checked by the wiring test).
+- Every API route in `app.py` except `/` is referenced by `script.js` (checked by the wiring test).

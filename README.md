@@ -29,7 +29,7 @@ Optional meeting transcription: run `./install-meetings.sh` (see `MEETINGS.md`).
 
 ## UI
 
-The web UI (`clipboardcop web`) is a sidebar app with seven sections: Overview, Clipboard, Commands, Meetings, Summaries, Chat and Settings. It has light and dark themes (follows the system, toggle in the sidebar), uses an inline icon set and works offline. Feature-to-endpoint map: [`docs/ui-inventory.md`](docs/ui-inventory.md).
+The web UI (`clipboardcop web`) is a sidebar app with seven sections: Overview, Clipboard, Commands, Meetings, Summaries, Chat and Settings. It has light and dark themes (follows the system, toggle in the sidebar), uses an inline icon set, works offline, and is keyboard accessible (skip link, labelled controls, reduced-motion support). Feature-to-endpoint map: [`docs/ui-inventory.md`](docs/ui-inventory.md).
 
 | Light | Dark |
 |---|---|

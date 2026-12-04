@@ -12,10 +12,12 @@ const THEME_KEY = "clipboardcop-theme";
 const $ = (id) => document.getElementById(id);
 const activePolls = new Map();
 let currentRoute = "";
+let viewerGen = 0; // bumped on every openViewer so late Explain results are dropped
 let currentEntryId = null; // entry shown in the viewer dialog (null for transcripts etc.)
 let viewerText = ""; // text currently in the viewer, for Copy / Explain
 let processingPoll = null; // interval id while a manual recording transcribes
 let chatHistory = [];
+let chatGen = 0; // bumped by clearChat so in-flight answers are dropped
 let chatConnectorsLoaded = false;
 let summarizeConnectorsLoaded = false;
 const entryCache = new Map(); // id -> entry, so Copy/Explain need no extra request
@@ -110,6 +112,11 @@ function promptDialog(label, value) {
   });
 }
 
+// Stop Explain polls that write into the shared viewer result box.
+function stopViewerPolls() {
+  for (const [sid, info] of [...activePolls]) if (info.resultId === "dlg-result") stopPolling(sid);
+}
+
 // Open the shared viewer. mode: "text" | "image" | "html"; opts.entryId enables Delete.
 function openViewer(title, mode, opts = {}) {
   $("dlg-title").textContent = title;
@@ -118,6 +125,8 @@ function openViewer(title, mode, opts = {}) {
   show($("dlg-html"), mode === "html");
   show($("dlg-result"), false);
   $("dlg-result").innerHTML = "";
+  viewerGen++;
+  stopViewerPolls();
   currentEntryId = opts.entryId || null;
   show($("dlg-delete"), !!opts.entryId);
   show($("dlg-copy"), !!opts.copy);
@@ -191,6 +200,12 @@ function routeFromHash() {
   return ROUTES.includes(r) ? r : "overview";
 }
 
+// Hash changes that are not routes (e.g. an in-page anchor) must not switch the page.
+function onHashChange() {
+  const r = location.hash.replace(/^#/, "");
+  if (ROUTES.includes(r)) showRoute(r, true);
+}
+
 function showRoute(route, focus) {
   currentRoute = route;
   ROUTES.forEach((r) => { show($(`view-${r}`), r === route); });
@@ -250,6 +265,7 @@ async function pollStatus(sessionId, resultId, type, initialData) {
         return;
       }
       const data = await resp.json();
+      if (!activePolls.has(sessionId)) return; // stopped while the request was in flight
       if (data.status === "completed") {
         stopPolling(sessionId);
         renderAiResult(resultId, type, initialData, data.result);
@@ -598,7 +614,10 @@ async function loadRecentEntries() {
       box.innerHTML = emptyHtml("No entries yet. Copy something to get started.");
       return;
     }
+    const a = box.contains(document.activeElement) ? document.activeElement : null;
+    const keep = a && a.dataset.id ? `[data-act="${a.dataset.act}"][data-id="${a.dataset.id}"]` : null;
     box.innerHTML = data.entries.map((e) => entryRow(e, true)).join("");
+    if (keep) { const el = box.querySelector(keep); if (el) el.focus({ preventScroll: true }); }
   } catch (e) {
     box.innerHTML = emptyHtml("Error loading entries");
   }
@@ -706,6 +725,7 @@ async function explainText(content, title) {
     $("dlg-text").textContent = content;
     viewerText = content;
   }
+  stopViewerPolls(); // a repeat click replaces the earlier session
   show(res, true);
   res.className = "result loading";
   res.innerHTML = 'Asking the model… <span class="spinner"></span>';
@@ -713,8 +733,10 @@ async function explainText(content, title) {
 }
 
 async function startExplain(content, resultId) {
+  const gen = viewerGen;
   try {
     const data = await api("POST", "/api/summary/explain", { content, type: "text" });
+    if (resultId === "dlg-result" && gen !== viewerGen) return; // viewer moved to another entry
     if (data.error) { showAiError(resultId, data.error); return; }
     if (!data.ollama_available) { showOllamaUnavailable(resultId); return; }
     if (!data.session_id) { showAiError(resultId, "Could not start explanation."); return; }
@@ -1025,6 +1047,7 @@ async function sendChat() {
 }
 
 function pollChat(sessionId, bubble) {
+  const gen = chatGen;
   const check = async () => {
     try {
       const resp = await fetch(`/api/summary/status/${sessionId}`);
@@ -1033,6 +1056,7 @@ function pollChat(sessionId, bubble) {
         return;
       }
       const data = await resp.json();
+      if (gen !== chatGen) { clearInterval(timer); return; }
       if (data.status === "completed") {
         clearInterval(timer);
         const answer = data.result || "(no answer)";
@@ -1053,6 +1077,7 @@ function pollChat(sessionId, bubble) {
 
 function clearChat() {
   chatHistory = [];
+  chatGen++;
   $("ch-messages").innerHTML = emptyHtml("Pick a context (or none), then ask a question.");
 }
 
@@ -1102,9 +1127,11 @@ async function loadMeetingStatus() {
 
     const warn = $("mt-mic-warning");
     if (env.sounddevice) {
-      let micOk = true;
-      try { micOk = !!(await api("GET", "/api/meetings/mic-test")).available; } catch (e) { micOk = true; }
-      show(warn, !micOk);
+      if (currentRoute === "meetings") { // the warning lives on the Meetings page only
+        let micOk = false;
+        try { micOk = !!(await api("GET", "/api/meetings/mic-test")).available; } catch (e) { micOk = false; }
+        show(warn, !micOk);
+      }
     } else {
       show(warn, false);
     }
@@ -1399,6 +1426,8 @@ function onEnter(id, fn) { on(id, "keydown", (e) => { if (e.key === "Enter") fn(
 
 function setupEventListeners() {
   document.addEventListener("click", (e) => {
+    const c = e.target.closest("[data-dlg-cancel]");
+    if (c) c.closest("dialog").close("cancel");
     const el = e.target.closest("[data-act]");
     if (el && ACTIONS[el.dataset.act]) ACTIONS[el.dataset.act](el);
   });
@@ -1481,7 +1510,7 @@ function setupEventListeners() {
   on("dlg-viewer", "click", (e) => { if (e.target === $("dlg-viewer")) closeViewer(); }); // backdrop click
   on("dlg-viewer", "close", () => { currentEntryId = null; });
   on("dlg-copy", "click", () => copyText(viewerText));
-  on("dlg-explain", "click", () => explainText(viewerText));
+  on("dlg-explain", "click", () => withLoading("dlg-explain", () => explainText(viewerText)));
   on("dlg-delete", "click", () => { if (currentEntryId) deleteEntry(currentEntryId, true); });
 }
 
@@ -1490,7 +1519,8 @@ document.addEventListener("DOMContentLoaded", () => {
   setupEventListeners();
   $("sm-daily-date").value = today();
   $("sm-weekly-date").value = today();
-  window.addEventListener("hashchange", () => showRoute(routeFromHash(), true));
+  window.addEventListener("hashchange", onHashChange);
+  document.querySelector(".skip-link").addEventListener("click", (e) => { e.preventDefault(); $("app-main").focus(); });
   showRoute(routeFromHash(), false);
   resumeActivePolls();
 
